@@ -746,6 +746,9 @@ class ReportGenerator:
     """
 
     # 月份 → (预算列, 实际列)  0-based
+    # 财务年月序默认 2025年12月~2026年11月（账本数据为空时的兜底）；
+    # generate 时按账本数据最早月份动态推断财务年并重建实例属性（见 _fiscal_months_from），
+    # 一般不会用到默认值
     MONTH_COLS = {
         '202512': (4, 21), '202601': (5, 23), '202602': (6, 25), '202603': (7, 27),
         '202604': (8, 29), '202605': (9, 31), '202606': (10, 33), '202607': (11, 35),
@@ -756,6 +759,22 @@ class ReportGenerator:
         ('202604', '4月'), ('202605', '5月'), ('202606', '6月'), ('202607', '7月'),
         ('202608', '8月'), ('202609', '9月'), ('202610', '10月'), ('202611', '11月'),
     ]
+
+    # ── 财务年月序动态推断 ──
+    # 财务年 = 上一年12月 ~ 当年11月（12个月）。账本数据最早月份落在哪个财务年，
+    # 报表的 12 个月就从那个财务年取：
+    #   最早 202605 → 2025年12月~2026年11月；最早 202412 → 2023年12月~2024年11月；
+    #   最早 202512（本身是12月）→ 2025年12月~2026年11月
+    def _fiscal_months_from(self, earliest_ym):
+        """按账本最早月份重建 self.MONTH_LABELS / self.MONTH_COLS。
+        预算列固定从 E 列(4)起连续12列，决算列从 DEC_START(21)起每月份2列（与模板布局一致）；
+        12月标签"25年12月"（两位年），1~11月标签"1月"~"11月"。"""
+        y, mo = int(earliest_ym[:4]), int(earliest_ym[4:])
+        y0 = y if mo == 12 else y - 1   # 财务年起点年：最早月份是12月 → 当年；否则上一年
+        self.MONTH_LABELS = [(f"{y0}12", f"{y0 % 100}年12月")]
+        self.MONTH_LABELS += [(f"{y0 + 1}{m:02d}", f"{m}月") for m in range(1, 12)]
+        self.MONTH_COLS = {ym: (COL_BUDGET_START + i, COL_DEC_START + i * 2)
+                           for i, (ym, _) in enumerate(self.MONTH_LABELS)}
 
     def __init__(self, output_dir=None, budget_dir=None):
         # 输出目录：不在这里建。生成文件时才按"文件对应的时间"建文件夹
@@ -827,6 +846,9 @@ class ReportGenerator:
         # R 之后的列一律不读）
         l1_ratio = {}   # 合计行：l1 → R 值
         l2_ratio = {}   # 小计行：(l1, l2) → R 值
+        # 合计/小计/总计/销售收入/二级本身行/平铺行的预算值（12个月+Q累计），
+        # 生成时整行照搬（空白月份保持 None 留空，0 显示"-"）
+        sum_budget = {'l1': {}, 'l2': {}, 'total': None, 'sales': None, 'flat': {}}
         if data and len(data) >= 8:
             for row in data[6:]:
                 if not any(row):
@@ -859,16 +881,56 @@ class ReportGenerator:
                         except (ValueError, TypeError):
                             pass
                 if not l3 or l3 == '小计' or l3.startswith('='):
+                    # 合计/总计/销售收入行的预算：生成时整行照搬，不自己算
+                    # （预算文件的"管理费用合计""办公费小计""总计""销售收入"行
+                    # 都有完整数值）；空月份保持 None，生成时留空不置零
+                    vs = []
+                    for c in range(COL_BUDGET_START, COL_BUDGET_TOTAL + 1):
+                        v = row[c] if c < len(row) else None
+                        try:
+                            vs.append(float(v) if v is not None and str(v).strip() != '' else None)
+                        except (ValueError, TypeError):
+                            vs.append(None)
+                    if l1 == '总计':
+                        sum_budget['total'] = vs
+                    elif l1 == '销售收入':
+                        sum_budget['sales'] = vs
+                    elif l3 == '小计':
+                        sum_budget['l2'][(l1, l2)] = vs
+                    elif not l3 and l2.endswith('合计'):
+                        sum_budget['l1'][l1] = vs
+                    elif not l3 and l2 and l2 != l1 and (l1, l2) not in sum_budget['l2']:
+                        # 二级本身行（三级为空，如"租赁费"）：小计行预算也照搬
+                        # 本身行（空白月份保持 None，留空不置 0）；已有小计行值不覆盖
+                        sum_budget['l2'][(l1, l2)] = vs
+                    elif not l3 and l1 and not l2 and l1 != '费用占收入比':
+                        # 一级平铺科目行（二级/三级为空，如"低值易耗品"）：
+                        # 值挂到 sum_budget['flat']，生成时该科目的平铺行
+                        # （direct 行）按原值照搬（空白月份保持 None 留空）
+                        sum_budget['flat'][l1] = vs
                     continue
                 vals = []
                 for c in range(COL_BUDGET_START, COL_BUDGET_TOTAL + 1):
                     v = row[c] if c < len(row) else None
                     try:
-                        vals.append(float(v) if v is not None and str(v).strip() != '' else 0.0)
+                        # 明细科目：文件空白月份保留 None（生成时留空），
+                        # 0 与非空数值原样保留（0 显示"-"）
+                        vals.append(float(v) if v is not None and str(v).strip() != '' else None)
                     except (ValueError, TypeError):
-                        vals.append(0.0)
+                        vals.append(None)
                 if l3 not in budget:
                     budget[l3] = vals
+                if l3 == l2 and l2 and l1 and l2 != l1 and (l1, l2) not in sum_budget['l2']:
+                    # 二级本身行（如"工资|工资"）：小计行的预算也照搬本身行
+                    # （空白月份保持 None，留空不置 0）；已有小计行值时不覆盖
+                    svs = []
+                    for c in range(COL_BUDGET_START, COL_BUDGET_TOTAL + 1):
+                        v = row[c] if c < len(row) else None
+                        try:
+                            svs.append(float(v) if v is not None and str(v).strip() != '' else None)
+                        except (ValueError, TypeError):
+                            svs.append(None)
+                    sum_budget['l2'][(l1, l2)] = svs
                 # 收集科目行（含层级），用于生成时补充
                 if l3 not in seen:
                     seen.add(l3)
@@ -887,7 +949,7 @@ class ReportGenerator:
                         except (ValueError, TypeError):
                             budget_ratio[c - COL_BUDGET_START] = None
                     break
-        return budget, subjects, income, budget_ratio, l1_ratio, l2_ratio
+        return budget, subjects, income, budget_ratio, l1_ratio, l2_ratio, sum_budget
 
     # 部门编号：部门索引中 小组名==部门名 的那一行（该行编号即部门编号）；
     # 预览时检查预算文件是否齐全也用同一个取法
@@ -902,6 +964,10 @@ class ReportGenerator:
         return dept_code
 
     def generate(self, dept_name, year_month, analyzer, df_detail):
+        # 财务年月序按账本数据动态推断：最早月份 → 所在财务年（上一年12月~当年11月），
+        # 决定报表 12 个月份列（预算列/决算列/表头月份标签全部跟随）
+        if analyzer.dept_ledger:
+            self._fiscal_months_from(min(analyzer.dept_ledger)[0])
         # 先确保输出文件夹建好（第一次调 generate 时按「时间」建 202605费用执行 文件夹）
         os.makedirs(self._ensure_output_dir(year_month), exist_ok=True)
         dept_code = self._dept_code(analyzer, dept_name)
@@ -934,11 +1000,12 @@ class ReportGenerator:
         budget_ratio = [None] * 13
         l1_ratio = {}    # 预算文件合计行的 R 列值（费用占收入比）
         l2_ratio = {}    # 预算文件小计行的 R 列值
+        sum_budget = {'l1': {}, 'l2': {}, 'total': None, 'sales': None, 'flat': {}}  # 合计/小计/总计/销售收入行的预算值（照搬用）
         bf = self._find_budget_file(dept_name, dept_code)
         if bf:
             try:
                 (budget, budget_subjects, income, budget_ratio,
-                 l1_ratio, l2_ratio) = self._read_budget(bf)
+                 l1_ratio, l2_ratio, sum_budget) = self._read_budget(bf)
             except Exception as e:
                 print(f"  [预算] {dept_name} 读取失败: {e}")
         else:
@@ -950,7 +1017,7 @@ class ReportGenerator:
         ws1 = wb.add_worksheet("2026费用执行")
         self._write_sheet1(ws1, dept_name, year_month, analyzer, actual,
                            budget, budget_subjects, income, budget_ratio,
-                           l1_ratio, l2_ratio, fmts)
+                           l1_ratio, l2_ratio, sum_budget, fmts)
 
         # ════════════════════════════════════════════
         # Sheet2 费用汇总：行=三级科目，列=部门/小组×月份
@@ -1111,8 +1178,10 @@ class ReportGenerator:
 
     def _write_sheet2(self, ws2, dept_name, analyzer, budget, fmts):
         """Sheet2 费用汇总：行=三级科目，列=部门/小组×月份。
-        不顶格：第1行留空，表头从第2行起；列顺序：部门本身块(编号)最前 → 各小组块；
-        月份=数据区间内全部月份（无数据的月份也列出），从左往右递减（最新在左）；
+        不顶格：Excel第1行留空；表头两行：第2行=小组编号（跨月份列合并）+汇总列名
+        （小组号+"汇总"），第3行=费用名称|总计|各月份；部门只有 1 个小组时
+        不加小组汇总列；
+        每块最左一列=该小组汇总（全部月份合计）；月份从左往右递减（最新在左）；
         相邻块 浅青绿/浅黄绿 交替（表头+数据整块上色）；最后一行=总计（每列求和）。
         单元格规则：决算有实际金额 → 填数据；决算没有但预算有金额 → 置 0 显示"-"；
         预算决算都没有 → 留空"""
@@ -1157,15 +1226,20 @@ class ReportGenerator:
         for g in team_groups:
             col_groups.append((g, team_code.get(g, g), month_range))
 
-        # 每列所属块的边框色：空白格跟块上色（列2起每块连续，蓝/黄交替）
+        # 部门只有 1 个小组（无其他小组块）时不加小组汇总列
+        has_sum = len(col_groups) >= 2
+        sum_w = 1 if has_sum else 0   # 每块汇总列宽度（0 或 1）
+
+        # 每列所属块的边框色：空白格跟块上色（列2起每块连续，蓝/黄交替；
+        # 每块 = [1列小组汇总] + 月份列）
         col_color = {}
         col2 = 2
         for bi, (g, code, ms) in enumerate(col_groups):
             n = len(ms) if ms else 1
             f = fmts['border_blue'] if bi % 2 == 0 else fmts['border_yellow']
-            for c in range(col2, col2 + n):
+            for c in range(col2, col2 + n + sum_w):
                 col_color[c] = f
-            col2 += n
+            col2 += n + sum_w
 
         # ── 再写表：表头 → 科目行 → 总计行 → 补边框/列宽 ──
         # 记录已写格：表头行~最后一行所有格子（含空白）统一补边框
@@ -1183,20 +1257,26 @@ class ReportGenerator:
                     w2.add((i + ROW_OFF, j))
             ws2.merge_range(r1 + ROW_OFF, c1, r2 + ROW_OFF, c2, v, fmt)
 
-        # ── 表头（第2行起，第1行留空不顶格）：费用名称 | 总计 | 部门块 | 小组块… ──
-        col = 0
-        wr2(0, col, '费用名称', fmts['h']); col += 1
-        wr2(0, col, '总计', fmts['h']); col += 1
+        # ── 表头（第1行=小组编号跨列合并；第2行=费用名称|总计|小组汇总|月份）──
+        # 费用名称/总计 在第二行；小组汇总表头也在第二行（编号合并区下方）；
+        # 编号合并覆盖 [汇总列+月份列]；列0/1 留给费用名称/总计
+        col = 2
         for bi, (g, code, ms) in enumerate(col_groups):
             n = len(ms) if ms else 1
             hfmt = fmts['h_blue'] if bi % 2 == 0 else fmts['h_yellow']
-            if n > 1:
-                mr2(0, col, 0, col + n - 1, code, hfmt)
+            # 小组编号合并（第2行表头，带块色）：覆盖小组汇总列 + 月份列
+            if n + sum_w > 1:
+                mr2(0, col, 0, col + n - 1 + sum_w, code, hfmt)
             else:
                 wr2(0, col, code, hfmt)
+            if has_sum:
+                # 小组汇总列（第2行，编号合并区下方）：列名 = 小组编号 + "汇总"
+                wr2(1, col, f"{code}汇总", hfmt)
             for i, m in enumerate(ms):
-                wr2(1, col + i, m, hfmt)
-            col += n
+                wr2(1, col + sum_w + i, m, hfmt)
+            col += n + sum_w
+        wr2(1, 0, '费用名称', fmts['h'])
+        wr2(1, 1, '总计', fmts['h'])
 
         # ── 科目行（第2行表头下方起），块内数字用块颜色 ──
         # 行序=科目索引的行序；索引里没有的科目排在最后
@@ -1220,6 +1300,17 @@ class ReportGenerator:
                 nfmt = fmts['num_blue'] if bi % 2 == 0 else fmts['num_yellow']
                 # 置 0 格（预算有、决算无）用财务格式显示"-"（带所属块的块色背景）
                 zfmt = fmts['acct_blue'] if bi % 2 == 0 else fmts['acct_yellow']
+                if has_sum:
+                    # 小组汇总列（该组全部月份合计，按各格显示值累加与总计列口径一致）；
+                    # 无金额时按科目预算判断：有预算 → 置 0 显示"-"，没有 → 留空
+                    gv = sum(round(subj_group_month[l3].get((g, m), 0), 2) for m in ms)
+                    if gv:
+                        wr2(rr, col, round(gv, 2), nfmt)
+                    else:
+                        bq = (bvals[12] if bvals and len(bvals) > 12 else 0.0) or 0.0
+                        if bq:
+                            wr2(rr, col, 0, zfmt)
+                    col += 1
                 for m in ms:
                     v = subj_group_month[l3].get((g, m), 0)
                     if v:
@@ -1240,27 +1331,37 @@ class ReportGenerator:
         # ── 总计行（最后一行）：每列求和 ──
         ncols = col   # 总列数（2 + Σ块列数）
         col_totals = [0.0] * ncols
+        month_sum = 0.0   # 全部月份列显示值之和（= 各科目行"总计"列之和，不含汇总列）
         for l3 in subj_totals:
             col = 2
             for g, code, ms in col_groups:
+                if has_sum:
+                    # 小组汇总列 = 该块各月显示值之和（与月份列总计完全一致）
+                    col_totals[col] += sum(
+                        round(subj_group_month[l3].get((g, m), 0), 2) for m in ms)
+                    col += 1
                 for m in ms:
                     # 按各格显示值(保留2位)累加，保证"总计 = 各格之和"无舍入差
-                    col_totals[col] += round(subj_group_month[l3].get((g, m), 0), 2)
+                    v = round(subj_group_month[l3].get((g, m), 0), 2)
+                    col_totals[col] += v
+                    month_sum += v
                     col += 1
         wr2(rr, 0, '总计', fmts['h'])
-        # 总计行的 0 值也按财务格式显示"-"
-        t1 = round(sum(col_totals[2:]), 2)
+        # 总计行的 0 值也按财务格式显示"-"；
+        # 总数列 = 各科目行"总计"列之和（只含月份列，汇总列是各月合计不重复计入）
+        t1 = round(month_sum, 2)
         wr2(rr, 1, t1, fmts['num_yuan'] if t1 else fmts['acct'])
         for c in range(2, ncols):
             tv = round(col_totals[c], 2)
             wr2(rr, c, tv, fmts['num_yuan'] if tv else fmts['acct'])
         rr += 1
 
-        # 补边框：第2行(表头) ~ 最后一行，列0 ~ 总列数-1，空白格也画线
-        # 第1行完全留空不动（不画线不上色，颜色从第2行开始）；
+        # 补边框：表头行 ~ 最后一行（偏移 ROW_OFF 后从 Excel 第2行起），
+        # 列0 ~ 总列数-1，空白格也画线；Excel第1行完全留空不动
+        # （不画线不上色，颜色从第2行开始）；
         # 块内的空白格用块色（无数据月份/科目在块内自动带色）；
         # 已登记(w2)的格子不重写，避免覆盖表头/数字
-        for r2 in range(1, rr + 1):
+        for r2 in range(ROW_OFF, rr + 1):
             for c2 in range(0, ncols):
                 if (r2, c2) not in w2:
                     ws2.write(r2, c2, '', col_color.get(c2, fmts['border']))
@@ -1290,7 +1391,7 @@ class ReportGenerator:
 
     def _write_sheet1(self, ws, dept_name, year_month, analyzer, actual,
                       budget, budget_subjects, income, budget_ratio,
-                      l1_ratio, l2_ratio, fmts):
+                      l1_ratio, l2_ratio, sum_budget, fmts):
         """动态科目行 + 模板合并逻辑 + 样式。
         编排器：算列布局/写表闭包，科目行计算/表头/数据行/收尾 拆给子方法。"""
         # 决算列只写到生成月份：预算列12个月全保留；决算（实际金额/完成率）
@@ -1322,30 +1423,48 @@ class ReportGenerator:
             return sum(actual.get((m, k[0], k[1], k[2]), 0.0) for k in keys)
 
         def budget_amt(keys, m):
+            # 单科目：直接取预算文件该科目当月原值（文件空白为 None，生成时留空）
+            vals = budget.get(keys[0][2]) if len(keys) == 1 else None
+            if vals is not None:
+                for i, (ym, _) in enumerate(self.MONTH_LABELS):
+                    if ym == m:
+                        return vals[i] if i < len(vals) else None
+                return None
             total = 0.0
             for k in keys:
                 vals = budget.get(k[2])
                 if vals:
                     for i, (ym, _) in enumerate(self.MONTH_LABELS):
                         if ym == m:
-                            total += vals[i]
+                            total += vals[i] if i < len(vals) and vals[i] is not None else 0.0
             return total
 
         def budget_total(keys):
+            # 单科目：直接取预算文件该科目本年累计列原值（文件空白为 None，留空）
+            vals = budget.get(keys[0][2]) if len(keys) == 1 else None
+            if vals is not None:
+                return vals[12] if len(vals) > 12 else None
             total = 0.0
             for k in keys:
                 vals = budget.get(k[2])
                 if vals:
-                    total += vals[12] if len(vals) > 12 else sum(vals)
+                    total += vals[12] if len(vals) > 12 and vals[12] is not None \
+                        else sum(v for v in vals if v is not None)
             return total
 
         # 一行写满：预算12个月 + 决算区（实际金额/完成率）+ 本年累计/累计完成率 + Q/R 灰格
-        # fill_zero：合计行/小计行/单明细二级行的无值格全部置 0，财务格式显示"-"；
-        # gray：灰色区域行（一级合计/总计/销售收入/费用占收入比），无值格也铺灰底；
-        # Q 列（预算本年累计）与 AH 列（实际本年累计）所有行的无值格都置 0 显示"-"
+        # 通用规则：金额为 0 的格全部用财务格式显示"-"（预算列/决算区/Q 列都是）
+        # 预算列（E~P）与预算文件逐格一致：文件空白（None）留空不置 0（灰行
+        #   铺灰底空），0 用财务格式显示"-"，非 0 照搬数值；
+        #   bvals：合计/小计/总计/销售收入/二级本身行/平铺行的预算值列表
+        #   （照搬预算文件该行，不自己算）；bvals 为 None 的明细行按科目逐月
+        #   取原值（budget_amt：单科目保留文件空白为 None，多科目聚合 None 当 0）
+        # 决算区：预算金额非 0 但实际为 0 → 实际金额置 0 显示"-"，完成率算出 0%
+        # gray：灰色区域行（一级合计/总计/销售收入/费用占收入比），无值格铺灰底；
+        # Q 列（预算本年累计）：文件空白留灰底空、0 显示"-"、非 0 写数值
         # bold：底部三行（总计/销售收入/费用占收入比）所有字体加粗
         def write_row(r, keys, num_fmt=fmts['num'], rate_fmt=fmts['rate'],
-                      fill_zero=False, gray=False, bold=False, ratio=None):
+                      fill_zero=False, gray=False, bold=False, ratio=None, bvals=None):
             if bold:
                 num_fmt = fmts['gray_num_bold']
                 rate_fmt = fmts['gray_rate_bold']
@@ -1354,22 +1473,35 @@ class ReportGenerator:
             else:
                 acct0 = fmts['acct_gray'] if gray else fmts['acct']
                 rate0 = fmts['rate0_gray'] if gray else fmts['rate0']
-            b_total = budget_total(keys)
+            b_total = (bvals[12] if len(bvals) > 12 else None) if bvals is not None \
+                else budget_total(keys)
             a_total = 0.0
-            # 预算列12个月全保留（每月一列）
-            for ym, _ in self.MONTH_LABELS:
+
+            # 第 i 个月（月序）的预算值：照搬行取文件值（空白 None），明细行计算
+            def bval(i, ym):
+                if bvals is not None:
+                    return bvals[i] if i < len(bvals) else None
+                return budget_amt(keys, ym)
+
+            # 预算列12个月全保留（每月一列）：与预算文件逐格一致——
+            # 文件空白（None）留空不置 0（灰行铺灰底空），0 用财务格式
+            # 显示"-"，非 0 写数值（照搬行和明细行同一套规则）
+            for i, (ym, _) in enumerate(self.MONTH_LABELS):
                 bc = self.MONTH_COLS[ym][0]
-                b = budget_amt(keys, ym)
+                b = bval(i, ym)
+                if b is None:
+                    if gray:
+                        wr(r, bc, '', fmts['gray_num'])
+                    continue
                 if b:
                     wr(r, bc, round(b, 2), num_fmt)
-                elif fill_zero:
+                else:
                     wr(r, bc, 0, acct0)
-                elif gray:
-                    wr(r, bc, '', fmts['gray_num'])
-            # 决算列只到生成月份（实际金额+完成率），未到月份不生成
+            # 决算列只到生成月份（实际金额+完成率），未到月份不生成；
+            # 照搬行完成率分母也用文件值（与预算列显示一致）
             for i, (ym, _) in enumerate(active):
                 ac = DEC_START + i * 2
-                b = budget_amt(keys, ym)
+                b = bval(i, ym)
                 a = month_amt(keys, ym)
                 if a:
                     wr(r, ac, round(a, 2), num_fmt)
@@ -1386,8 +1518,11 @@ class ReportGenerator:
                     wr(r, ac, '', fmts['gray_num'])
                     wr(r, ac + 1, '', fmts['gray_rate'])
                 a_total += a
-            # Q-U列（0-based 16-20）灰色背景：Q列（预算本年累计）无值置0显示"-"（所有行）
-            if b_total:
+            # Q-U列（0-based 16-20）灰色背景：Q列（预算本年累计）与预算文件
+            # 逐格一致——文件空白留灰底空、0 用财务格式显示"-"、非 0 写数值
+            if b_total is None:
+                wr(r, COL_BUDGET_TOTAL, '', fmts['gray_num'])
+            elif b_total:
                 wr(r, COL_BUDGET_TOTAL, round(b_total, 2), fmts['gray_num'])
             else:
                 wr(r, COL_BUDGET_TOTAL, 0, fmts['acct_gray'])
@@ -1450,7 +1585,7 @@ class ReportGenerator:
         # 3) 数据行
         state = self._sheet1_write_data_rows(
             ws, dept_name, line_items, l2_keys, l1_keys, all_keys, income,
-            budget_ratio, l1_ratio, l2_ratio, write_row, gray_fill,
+            budget_ratio, l1_ratio, l2_ratio, sum_budget, write_row, gray_fill,
             budget_amt, budget_total, wr, mr, fmts)
         # 4) 一级/二级纵向合并 + 补边框 + 列宽
         self._sheet1_finalize(ws, state, last_col, n_act, DEC_START, cum_c, cum_r_c,
@@ -1498,10 +1633,11 @@ class ReportGenerator:
             vals = budget.get(l3)
             if not vals:
                 continue
-            out = nb.setdefault(disp, [0.0] * len(vals))
+            out = nb.setdefault(disp, [None] * len(vals))
             for i, v in enumerate(vals):
-                if v:
-                    out[i] += v
+                if v is not None:
+                    # 空白月份（None）保持 None，生成时留空不置 0
+                    out[i] = (out[i] or 0.0) + v
         # 实际金额按编号归并：预算行 (l1,l2,l3) 自带编号（名称→编号的对应
         # 是预算文件本身就有的），账本里同名键的金额挪到编号对应的索引名键下
         if actual:
@@ -1619,11 +1755,16 @@ class ReportGenerator:
                     continue
                 # 二级行：三级列写"小计"，编号写入序号列(D)。
                 # 只有该二级下三级科目数 > 1 时才写小计行；只有一个三级科目时
-                # 不写小计，二级本身行的金额并入唯一科目行（detail 的 keys 带上 self_key）
+                # 不写小计，二级本身行的金额并入唯一科目行（detail 的 keys 带上 self_key）；
+                # 纯二级本身行（l3==l2 且无三级子科目，如"能源费|能源费"编号10）：
+                # 本身行就是唯一科目，也要小计行显示名称+编号，金额从本身行键取
                 self_key = (l1, l2, l2)
                 has_sub_total = len(items) > 1
+                if not items:
+                    has_sub_total = True
                 if has_sub_total:
-                    l1_lines.append(('l2_sub', l1, l2, l2_code.get((l1, l2), '')))
+                    # pure=True：纯二级本身行（无三级子科目），三级列留空不写"小计"
+                    l1_lines.append(('l2_sub', l1, l2, l2_code.get((l1, l2), ''), not items))
                 for (l3, code, note, ctrl, remark) in sorted(items, key=lambda x: l3_key(x, l1, l2)):
                     key = (l1, l2, l3)
                     dkeys = [key] if has_sub_total else [self_key, key]
@@ -1685,7 +1826,7 @@ class ReportGenerator:
     # ── Sheet1 数据行（一级合计/小计/明细/总计/销售收入/费用占收入比）──
     # 返回各一级起止行/二级起止行/尾部起点/最后行号，供纵向合并与补边框使用
     def _sheet1_write_data_rows(self, ws, dept_name, line_items, l2_keys, l1_keys, all_keys,
-                                income, budget_ratio, l1_ratio, l2_ratio,
+                                income, budget_ratio, l1_ratio, l2_ratio, sum_budget,
                                 write_row, gray_fill, budget_amt, budget_total, wr, mr, fmts):
         # ── 数据行 ──
         r = ROW_DATA0
@@ -1712,26 +1853,32 @@ class ReportGenerator:
                 wr(r, COL_CTRL, '', fmts['gray'])
                 wr(r, COL_NOTE, '', fmts['gray'])
                 wr(r, COL_REMARK, '', fmts['gray'])
-                # 合计行：无值格全部置 0 显示"-"（灰底财务格式）；
-                # R 列照搬预算文件该合计行的占比值（如"管理费用合计"0.02086）
+                # 合计行：预算列照搬预算文件该合计行（文件空白留空不置 0）；
+                # 决算区无值格置 0 显示"-"；R 列照搬预算文件该合计行的占比值
+                # （如"管理费用合计"0.02086）
                 write_row(r, l1_keys.get(l1, []), fmts['gray_num'], fmts['gray_rate'],
-                          fill_zero=True, gray=True, ratio=l1_ratio.get(l1))
+                          fill_zero=True, gray=True, ratio=l1_ratio.get(l1),
+                          bvals=sum_budget['l1'].get(l1))
                 r += 1
             elif typ == 'l2_sub':
                 l1, l2, code = item[1], item[2], item[3]
+                pure = len(item) > 4 and item[4]
                 l2_rows[(l1, l2)] = [r, r]
                 wr(r, COL_L1, '', fmts['l1'])
                 wr(r, COL_L2, l2, fmts['l2'])
-                wr(r, COL_L3, '小计', fmts['l3'])
+                # 纯二级本身行（无三级子科目）三级列留空，不写"小计"
+                wr(r, COL_L3, '' if pure else '小计', fmts['l3'])
                 wr(r, COL_NO, code, fmts['code'])
                 # S/T/U列（管控/说明/备注）灰底（Q-U列整列灰色）
                 wr(r, COL_CTRL, '', fmts['gray'])
                 wr(r, COL_NOTE, '', fmts['gray'])
                 wr(r, COL_REMARK, '', fmts['gray'])
-                # 小计行：无值格全部置 0 显示"-"；
-                # R 列照搬预算文件该小计行的占比值（如"办公费小计"56.535）
+                # 小计行：预算列照搬预算文件该小计行（文件空白留空不置 0）；
+                # 决算区无值格置 0 显示"-"；R 列照搬预算文件该小计行的占比值
+                # （如"办公费小计"56.535）
                 write_row(r, l2_keys.get((l1, l2), []), fill_zero=True,
-                          ratio=l2_ratio.get((l1, l2)))
+                          ratio=l2_ratio.get((l1, l2)),
+                          bvals=sum_budget['l2'].get((l1, l2)))
                 r += 1
             elif typ == 'detail':
                 l1, l2, l3, code, note, ctrl = item[1], item[2], item[3], item[4], item[5], item[6]
@@ -1754,7 +1901,11 @@ class ReportGenerator:
                 # keys：单明细时带 self_key（二级本身金额并入该行）
                 # 单明细二级科目行（dkeys 含 self_key）：无值格全部置 0 显示"-"
                 dkeys = item[8] if len(item) > 8 else [(l1, l2, l3)]
-                write_row(r, dkeys, fill_zero=len(dkeys) > 1)
+                # 预算列逐格照搬预算文件：l3 为空的二级本身行（预算文件
+                # "租赁费"式行）直接取文件该行值（空白留空、0 显示"-"）；
+                # 其余明细行按科目逐月取原值，文件空白月份留空
+                bv = sum_budget['l2'].get((l1, l2)) if not l3 else None
+                write_row(r, dkeys, fill_zero=len(dkeys) > 1, bvals=bv)
                 if (l1, l2) in l2_rows:
                     l2_rows[(l1, l2)][1] = r
                 r += 1
@@ -1774,7 +1925,10 @@ class ReportGenerator:
                 wr(r, COL_CTRL, ctrl, fmts['gray'])
                 wr(r, COL_NOTE, note, fmts['gray'])
                 wr(r, COL_REMARK, remark, fmts['gray'])
-                write_row(r, [(l1, l3, l3)])
+                # 预算列逐格照搬预算文件：一级平铺科目行（如"低值易耗品"）
+                # 取文件该行值（空白留空、0 显示"-"）；预算文件没有该行
+                # 时按科目逐月取原值
+                write_row(r, [(l1, l3, l3)], bvals=sum_budget['flat'].get(l3))
                 r += 1
             elif typ == 'total':
                 if tail_start is None:
@@ -1786,7 +1940,8 @@ class ReportGenerator:
                 wr(r, COL_CTRL, '', fmts['gray_bold'])
                 wr(r, COL_NOTE, '', fmts['gray_bold'])
                 wr(r, COL_REMARK, '', fmts['gray_bold'])
-                write_row(r, all_keys, fmts['gray_num'], fmts['gray_rate'], gray=True, bold=True)
+                write_row(r, all_keys, fmts['gray_num'], fmts['gray_rate'], gray=True, bold=True,
+                          bvals=sum_budget['total'])
                 r += 1
             elif typ == 'sales':
                 gray_rows.add(r)
@@ -1795,9 +1950,26 @@ class ReportGenerator:
                 wr(r, COL_CTRL, '', fmts['gray_bold'])
                 wr(r, COL_NOTE, '', fmts['gray_bold'])
                 wr(r, COL_REMARK, '', fmts['gray_bold'])
-                # 销售收入 = 本年预计收入（预算文件读来的 income，单位万元）：
-                # 预算列每月 = income/12，Q 列本年累计 = income；实际列留空
-                if income:
+                # 销售收入预算列照搬预算文件"销售收入"行（文件空白留空不置 0）；
+                # 预算文件没有该行时回退：每月 = income/12，Q 列本年累计 = income
+                sales_budget = sum_budget['sales']
+                if sales_budget:
+                    for i, (ym, label) in enumerate(self.MONTH_LABELS):
+                        bc, ac = self.MONTH_COLS[ym]
+                        v = sales_budget[i] if i < len(sales_budget) else None
+                        if v is not None:
+                            # 文件值原样写（0 用财务格式显示"-"）
+                            if v:
+                                wr(r, bc, round(v, 2), fmts['gray_num_bold'])
+                            else:
+                                wr(r, bc, 0, fmts['acct_gray_bold'])
+                    vq = sales_budget[12] if len(sales_budget) > 12 else None
+                    if vq is not None:
+                        if vq:
+                            wr(r, COL_BUDGET_TOTAL, round(vq, 2), fmts['gray_num_bold'])
+                        else:
+                            wr(r, COL_BUDGET_TOTAL, 0, fmts['acct_gray_bold'])
+                elif income:
                     for i, (ym, label) in enumerate(self.MONTH_LABELS):
                         bc, ac = self.MONTH_COLS[ym]
                         wr(r, bc, round(income / 12, 2), fmts['gray_num_bold'])
