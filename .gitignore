@@ -1,0 +1,37 @@
+# 打包产物
+dist/
+build/
+dist_新/
+*.spec.bak
+
+# 运行产物
+output/
+__pycache__/
+*.pyc
+
+# 用户数据（不进 git）
+config/
+
+# 数据文件（费用汇总/预算/生成报表）
+*.xlsx
+*.xls
+*.zip
+*.png
+~$*
+
+# IDE
+.vscode/
+.idea/
+
+# 临时诊断脚本（会话中生成的 _ 开头脚本）
+_check_*.py
+_diag_*.py
+_dump_*.py
+_verify_*.py
+
+# 只上传代码和版本更新说明（用户 2026-12-28 定）：历史记录、备份、项目说明文档一律不进 git
+history/
+备份/
+*_备份_*.py
+CLAUDE.md
+*.md

@@ -23,7 +23,7 @@
   config/部门索引.xlsx     承担组织→部门 映射（手动维护+程序追加）
   config/上次文件.txt      记住上次选择的文件路径
   config/计算部门.txt      记住上次勾选的部门
-  config/启动日志.txt      启动自检日志，出问题好排查
+  config/运行日志.txt      运行日志（启动自检 + 索引体检记录），出问题好排查
   output/                 生成的部门报表
 """
 
@@ -35,7 +35,8 @@ import os
 import re
 import sys
 from datetime import datetime, date
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 from python_calamine import CalamineWorkbook
@@ -92,12 +93,125 @@ OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 SUBJECT_INDEX_FILE = os.path.join(CONFIG_DIR, "科目索引.xlsx")
 DEPT_INDEX_FILE = os.path.join(CONFIG_DIR, "部门索引.xlsx")
 LAST_FILE = os.path.join(CONFIG_DIR, "上次文件.txt")
+# 运行日志：启动自检 + 索引体检结果。原来叫"启动日志.txt"，2026-10-14 起
+# 索引体检不再进界面提醒，一并写到这里，随名改叫"运行日志.txt"
+LOG_FILE = os.path.join(CONFIG_DIR, "运行日志.txt")
 
 # 格式模板（共用6部模板的格式）+ 各部门预算文件目录
 BUDGET_DIR = os.path.join(BASE_DIR, "预算文件")
 
 # 不参与计算的承担组织关键词
 SKIP_ORG_KEYWORDS = ['不分摊', '保证金', '押金', '借款', '还款', '资本金']
+
+# ── 预算表科目区的边界（2026-10-13 用户拍板）──────────────────────
+# 预算模板的科目区一定以"总计"行收尾，它下面只剩 销售收入/费用占收入比/
+# 注：…/前提条件说明：/1、2、3 说明文字。以前从第 7 行一直读到使用区域
+# 末尾、不设分界，表尾写的说明文字和手工加的零散行会被当科目读进来
+# （"1、人员招聘到位"这类文字进了 Sheet1 和国内汇总表）。现在读到"总计"
+# 行即视为科目区结束：它下面只认 销售收入/费用占收入比 两行本身（数值要
+# 照搬），其余一律不读。实测 26 个预算文件全都有"总计"行，改后只有
+# 20-毛织技术中心、32-毛织研发中心两处脏尾部消失，其余文件不受影响。
+BUDGET_TAIL_WORDS = ('总计', '销售收入', '费用占收入比')
+
+
+def is_budget_tail(l1, l3=''):
+    """是不是模板尾部行（总计/销售收入/费用占收入比）"""
+    return str(l1).strip() in BUDGET_TAIL_WORDS \
+        or str(l3).strip() in BUDGET_TAIL_WORDS
+
+
+def is_note_text(text):
+    """说明性文字而不是科目名：注：… / 前提条件说明： / 1、… / 1. … / （1）…"""
+    t = str(text or '').strip()
+    if not t:
+        return False
+    if t.startswith('注') or t.startswith('前提条件'):
+        return True
+    return bool(re.match(r'^[（(]?\d+\s*[、.．)）]', t))
+
+
+def summary_norm_key(l1, l2, l3):
+    """国内汇总表行并集去重键归一化：各部门预算文件对同一科目的三级名写法
+    可能不同（"租赁费|租赁费" vs "租赁费|空"、平铺行"低值易耗品|空|低值易耗品"），
+    归一为同一键避免并集重复行；本身行/合计行 C 名统一归一为空。
+    B 空 → 平铺行（C 填名与否都算同一行）；B==A 且 C 空/==A → 平铺行；
+    小计行保留 '小计'；C 有值且 != B → 明细行；其余（本身行/合计行）C 归一空"""
+    if not l2:
+        return (l1, '', '')              # 平铺行（B 空，C 填名与否同键）
+    if l2 == l1 and (not l3 or l3 == l1):
+        return (l1, '', '')              # 平铺行（B/C 填一级名）
+    if l3 == '小计':
+        return (l1, l2, '小计')
+    if l3 and l3 != l2:
+        return (l1, l2, l3)              # 明细行
+    return (l1, l2, '')                  # 本身行/合计行（C 填名与否同键）
+
+
+def unmatched_key(expense, budget_subj='', budget_code=''):
+    """未匹配项归堆键（2026-09-10 用户定：**预算编码优先**）
+
+    有预算编码 → 同一编号一律算一类（这些行本来就是按编号找科目，只是编号不在
+    索引里）；没编号 → 按 预算科目 + 费用名称 分堆（费用名为空的也能各归各的科目）。"""
+    if budget_code:
+        return ('编号', budget_code)
+    return ('科目', budget_subj, expense)
+
+
+def unmatched_label(info):
+    """未匹配项界面显示名：**费用名称和预算科目都明写**（空的那项写"（空）"），
+    有预算编码再附上——同一堆里这两项可能各不一样（尤其按编号归堆时），
+    写清楚才能看出这条为什么没匹配上、归属会连带影响哪些行"""
+    def _v(x):
+        return str(x).strip() if x else '（空）'
+
+    parts = [f'费用名称：{_v(info.get("expense"))}',
+             f'预算科目：{_v(info.get("budget_subj"))}']
+    code = str(info.get('budget_code') or '').strip()
+    if code:
+        parts.append(f'预算编码：{code}')
+    return '   '.join(parts)
+
+
+def unmatched_remember_names(info):
+    """归属时要记进索引"费用名称"列的词：**整堆出现过的 费用名称 + 预算科目**（去重）
+
+    同一预算编码只分一堆，堆里可能挂着好几种费用名（2026-09-10 用户定"编号一样的
+    分到一类"）；只记首行那两样的话，同堆其余几种下次照样弹出来——所以按堆全记。
+    整堆两样都空、只剩编号时退而记编号（否则白归一次，下次照样冒出来）"""
+    names = info.get('names')      # 手工构造/旧结构的 info 没有这个键 → 退回首行那两样
+    if not names:
+        names = [x for x in (info.get('expense'), info.get('budget_subj')) if x]
+    names = dict.fromkeys(x for x in names if x)      # 去重且保持出现顺序
+    if names:
+        return list(names)
+    bcode = (info.get('budget_code') or '').strip()
+    return [bcode] if bcode else []
+
+
+def src_rows_label(rows, max_show=10):
+    """未匹配费用的源数据位置短标签（**试做**，用户看过效果再定）
+
+    rows: [(源表Excel行号, 月份, 组织, 金额元, 预算科目, 预算编码), ...]
+    → '源表行号：12、45、78'；多于 max_show 个只列前几个，后面接 …（共 N 行）"""
+    nos = sorted({r[0] for r in rows})
+    if not nos:
+        return ''
+    head = '、'.join(str(n) for n in nos[:max_show])
+    tail = f'…（共 {len(nos)} 行）' if len(nos) > max_show else ''
+    return f'源表行号：{head}{tail}'
+
+
+def src_rows_tooltip(rows, max_show=200):
+    """鼠标悬停看逐行明细：
+    行号 / 月份 / 组织 / 金额（元）/ 费用名称 预算科目 预算编码"""
+    out = []
+    for r in sorted(rows)[:max_show]:
+        no, m, org, amt = r[:4]
+        subj = ' '.join(x for x in r[4:7] if x)
+        out.append(f'第{no}行\t{m}\t{org}\t{amt:,.2f}元' + (f'\t{subj}' if subj else ''))
+    if len(rows) > max_show:
+        out.append(f'…（共 {len(rows)} 行，只列前 {max_show} 行）')
+    return '\n'.join(out)
 
 
 def sc(series):
@@ -192,7 +306,7 @@ class DataCleaner:
         （避免选到索引表、空表等）
 
         known_orgs: 部门索引中的承担组织集合（编号+小组名，互为别名），
-        清洗后只保留这些组织的数据，其余行丢弃。
+        清洗后只保留这些组织的数据，其余行一律丢弃（不检查、不报错）。
         """
         wb = CalamineWorkbook.from_path(filepath)
         sheet_names = wb.sheet_names
@@ -251,11 +365,17 @@ class DataCleaner:
             stats['removed_sap'] = int(mask_sap.sum())
             df = df[~mask_sap]
 
-        # ── 第2步：只保留部门索引中选中的部门及其小组 ──
+        # ── 第2步：只保留部门索引中勾选的部门及其小组 ──
         # 费用承担组织去掉首尾空格后匹配 known_orgs（部门编号+小组名互为别名）；
-        # 空组织、未勾选的部门、不在索引里的组织全部整行丢弃。
+        # 不在勾选范围内的行（空组织、未勾选部门、不在索引里的组织）一律丢弃，
+        # 不检查也不报错。
         org_col = self.col_map['org']
         df[org_col] = sc(df[org_col])
+        # 组织列数值格式归一化：Excel 数值单元格读到 "11.0"/"11.00"，与索引文本 "11" 匹配不上，
+        # 会导致该组织整行被静默丢弃（2026-08-18：11部 33 行因此丢失）→ 去掉纯数字后的 ".0" 尾巴。
+        # 只在"整串为纯数字（可带 .0 尾巴）"时生效；数字+文字+字母混合的组织名
+        # （如 01毛织开发组、BETTEX UK、BD-Threadify）不触发，靠索引别名原样匹配。
+        df[org_col] = df[org_col].str.replace(r'^(\d+)(?:\.0+)?$', r'\1', regex=True)
         if known_orgs:
             mask_org = df[org_col].isin(known_orgs)
             stats['removed_unknown_org'] = int((~mask_org).sum())
@@ -268,14 +388,61 @@ class DataCleaner:
             if std in self.col_map:
                 col = self.col_map[std]
                 df[col] = sc(df[col])
+        # 预算编码数值格式归一化：同组织列，Excel 数值格式读到 "2101.0" 与科目索引
+        # 编号 "2101" 匹配不上，会整行进入未匹配（分类只做精确匹配）。
+        # 2026-08-19 发现源表 824 行受影响 → 去掉纯数字后的 ".0" 尾巴（保留前导零）。
+        if 'budget_code' in self.col_map:
+            df[self.col_map['budget_code']] = df[self.col_map['budget_code']].str.replace(
+                r'^(\d+)(?:\.0+)?$', r'\1', regex=True)
 
-        # ── 第4步：金额转数字（为0的行保留，空值按0）──
-        amt_col = self.col_map['amount']
-        df[amt_col] = pd.to_numeric(df[amt_col], errors='coerce').fillna(0)
-
-        # ── 第5步：记账月份统一格式，不因格式问题删行 ──
+        # ── 第4步：关键列数据异常检查（SAP空 + 选中部门内的行）──
+        # 异常行不参与统计：剔除并记录，由界面报错框提示用户处理。
+        # 检查列：金额（空/非数字）、记账月份（空/格式错）；
+        # 费用识别列（预算编码/预算科目/费用名称/原费用名称）全部为空、
+        # 无法判断这笔费用是什么 → 报错，让用户检查原始数据重新上传。
         month_col = self.col_map['month']
-        df['_month_parsed'] = df[month_col].apply(self._parse_month)
+        amt_col = self.col_map['amount']
+        amt_raw = df[amt_col].astype(str).str.strip()
+        amt_num = pd.to_numeric(amt_raw, errors='coerce')
+        bad_amt = amt_raw.eq('') | amt_num.isna()      # 金额为空或不是数字
+        month_parsed = df[month_col].apply(self._parse_month)
+        # 合法月份 = 解析成 6 位数字（202605）；空/None/解析不了保留原样 → 异常
+        bad_month = month_parsed.isna() | month_parsed.apply(
+            lambda t: not (isinstance(t, tuple)
+                           and re.fullmatch(r'\d{6}', str(t[0]))))
+        # 费用识别列（存在哪几列就查哪几列），全部为空才算异常
+        ident_cols = []
+        if 'budget_code' in self.col_map:
+            ident_cols.append(self.col_map['budget_code'])
+        ident_cols.append(self.col_map['budget_subj'])
+        ident_cols += [c for c in df.columns if '费用名称' in str(c)]
+        all_ident_empty = pd.Series(True, index=df.index)
+        for c in ident_cols:
+            all_ident_empty &= df[c].astype(str).str.strip().eq('')
+        bad_mask = bad_amt | bad_month | all_ident_empty
+        bad_rows = []
+        if bad_mask.any():
+            for idx in df.index[bad_mask]:
+                row = df.loc[idx]
+                causes = []
+                if bad_amt.loc[idx]:
+                    v = amt_raw.loc[idx]
+                    causes.append('金额为空' if v == '' else f'金额"{v}"不是数字')
+                if bad_month.loc[idx]:
+                    causes.append(f'记账月份"{row[month_col]}"为空或格式错误')
+                if all_ident_empty.loc[idx]:
+                    causes.append('预算编码/预算科目/费用名称/原费用名称都为空，无法判断费用')
+                bad_rows.append((int(idx) + 2, '；'.join(causes),
+                                 f'{row[month_col]} {row[self.col_map["expense"]]} 金额{amt_raw.loc[idx]}'))
+            df = df[~bad_mask]
+        stats['removed_bad'] = len(bad_rows)
+        stats['bad_rows'] = bad_rows
+
+        # ── 第5步：金额转数字（第4步已剔除金额空/非数字行，这里不会出现空值）──
+        df[amt_col] = pd.to_numeric(df[amt_col], errors='coerce')
+
+        # ── 第6步：记账月份统一格式，不因格式问题删行 ──
+        df['_month_parsed'] = month_parsed
 
         # 标准列（金额：保留原始单位"元"，清洗阶段不做万元换算；
         # Sheet2 费用汇总直接用元，Sheet1 生成时才 ÷10000 转万元）
@@ -283,7 +450,7 @@ class DataCleaner:
         df['_month_label'] = df['_month_parsed'].apply(lambda x: x[1] if x else '')
         df['_org'] = df[org_col]
         df['_expense'] = df[self.col_map['expense']]
-        df['_amount'] = pd.to_numeric(df[amt_col], errors='coerce').fillna(0)
+        df['_amount'] = pd.to_numeric(df[amt_col], errors='coerce')
         df['_budget_subj'] = df.get(self.col_map['budget_subj'], '')
         df['_budget_code'] = (df.get(self.col_map['budget_code'], '')
                               if 'budget_code' in self.col_map else '')
@@ -377,18 +544,26 @@ class IndexManager:
                 ctrl = str(r.get('管控部门', '')).strip()
                 if not (l1 and l2 and l3):
                     continue
-                # 三级科目名本身可匹配
-                self._subj_map[l3] = (l1, l2, l3, code, note, ctrl)
-                # 科目编号 → 科目（先出现的行优先，避免重复编号被后行覆盖）
+                tup = (l1, l2, l3, code, note, ctrl)
+                # 编号和名称完全等价：预算科目列/费用名称列填编号、
+                # 预算编码列填科目名/费用名都能命中同一科目。
+                # _subj_map（名称入口）：名称/费用名/编号，同名后者覆盖
+                self._subj_map[l3] = tup
                 if code:
-                    self._code_map.setdefault(code, (l1, l2, l3, code, note, ctrl))
+                    self._subj_map[code] = tup
+                # _code_map（编码入口）：编号重复先出现优先，名称键与 _subj_map 一致后者覆盖
+                if code:
+                    self._code_map.setdefault(code, tup)
+                self._code_map[l3] = tup
                 # 费用名称列：该三级科目可能包含的费用名，拆分后同样映射到该科目
+                # 分隔符规范（2026-08-20 起）：多个名称用空格隔开；顿号/逗号等旧数据仍兼容
                 fees = str(r.get('费用名称', '')).strip()
                 if fees:
                     for f in re.split(r'[，,;；、\s]+', fees):
                         f = f.strip()
                         if f:
-                            self._subj_map[f] = (l1, l2, l3, code, note, ctrl)
+                            self._subj_map[f] = tup
+                            self._code_map[f] = tup
 
         self._dept_map = {}
         if self.dept_df is not None and not self.dept_df.empty:
@@ -404,14 +579,25 @@ class IndexManager:
 
     def save_indexes(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
+        # 写盘失败弹窗（2026-08-20 用户要求）：最常见原因是索引文件被 Excel
+        # 打开占用——此时内存映射已改、本次会话仍能识别，但下次启动就忘了，
+        # 必须明确告知用户关掉 Excel 后重试
         try:
             self.subj_df.to_excel(SUBJECT_INDEX_FILE, index=False)
-        except Exception:
-            pass
+        except Exception as e:
+            if QApplication.instance():
+                QMessageBox.warning(
+                    None, '保存失败',
+                    f'科目索引保存失败，本次记住的归属下次启动会丢失。\n'
+                    f'请关闭 Excel 中打开的科目索引.xlsx 后重试。\n\n{e}')
         try:
             self.dept_df.to_excel(DEPT_INDEX_FILE, index=False)
-        except Exception:
-            pass
+        except Exception as e:
+            if QApplication.instance():
+                QMessageBox.warning(
+                    None, '保存失败',
+                    f'部门索引保存失败，本次记住的归属下次启动会丢失。\n'
+                    f'请关闭 Excel 中打开的部门索引.xlsx 后重试。\n\n{e}')
         # 写盘后自动重建映射缓存：调用方改完 df 只需 save_indexes 一次，
         # 无需再手动调 _build_maps（历史遗留的显式调用已逐步移除）
         self._build_maps()
@@ -421,8 +607,110 @@ class IndexManager:
         return self._subj_map.get(l3)
 
     def all_subjects(self):
-        """全部三级科目 → (l1,l2,l3,code,note,ctrl) 列表（_subj_map 的公开入口）"""
-        return list(self._subj_map.values())
+        """全部三级科目 → (l1,l2,l3,code,note,ctrl) 列表（_subj_map 的公开入口）
+        编号/名称/费用名多键指向同一科目，按值去重并保持索引表行序"""
+        return list(dict.fromkeys(self._subj_map.values()))
+
+    def check_conflicts(self):
+        """科目索引体检：返回冲突描述列表（空列表 = 没发现问题）
+
+        只体检、只报告，不自动改动索引（2026-10-13 用户要求：列出来让用户
+        自己决定留哪条）。问题的根源都是 `_build_maps` 的三张匹配表建法不
+        一致：名称表 `_subj_map` 是"后面覆盖前面"、编号表 `_code_map` 是
+        "先出现优先"，同一串字被多处使用时，走哪条路就归到哪一行。
+
+        ① 三级科目名重复：程序按名称只认最后一行，前面那些行在报表里
+           永远不会出现（索引里看得见、报表里没有，还不报错）；
+        ② 名称/费用名撞编号：同一串字既是某行的名称又是另一行的编号，
+           填在“预算科目”列和填在“预算编码”列会归到两个不同科目；
+        ③ 编号重复：多行共用一个编号，“预算编码”列认最先出现的行、
+           “预算科目”列认最后一行，两列结果不一致；
+        ④ 死行：名称、编号、费用名三条路都到不了的行（含一级/二级/三级
+           没填全的行），程序永远匹配不上。
+
+        一级/二级科目重复不算问题：它们只作分类，不进匹配表，同组多行
+        共用一个一级/二级是正常写法。
+
+        行号按 Excel 实际行号（表头第 1 行，数据从第 2 行起），与用户
+        看到的行号一致。
+        """
+        df = self.subj_df
+        if df is None or df.empty:
+            return []
+        out = []
+        recs = []
+        for i, (_, r) in enumerate(df.iterrows()):
+            excel_row = i + 2                       # 表头占第 1 行
+            l1 = str(r.get('一级科目', '') or '').strip()
+            l2 = str(r.get('二级科目', '') or '').strip()
+            l3 = str(r.get('三级科目', '') or '').strip()
+            code = self._subj_code(r)
+            fees = str(r.get('费用名称', '') or '').strip()
+            if not (l1 or l2 or l3 or code or fees):
+                continue                            # 整行空白，不算问题
+            path = ' / '.join([p for p in (l1, l2, l3) if p]) or '(空)'
+            recs.append({'row': excel_row, 'l1': l1, 'l2': l2, 'l3': l3,
+                         'code': code, 'path': path, 'fees': fees,
+                         'tup': (l1, l2, l3, code,
+                                 str(r.get('科目说明', '') or '').strip(),
+                                 str(r.get('管控部门', '') or '').strip())})
+
+        # 每行往匹配表里放了哪些键：三级科目名、科目编号、费用名称
+        # （_build_maps 只拿这三样建 _subj_map / _code_map；一级/二级只作
+        #  分类，各级重复是同组多行共用一个分类，正常，不算冲突）
+        keys = {}
+        for r in recs:
+            roles = []
+            if r['l3']:
+                roles.append(('三级科目名', r['l3']))
+            if r['code']:
+                roles.append(('科目编号', r['code']))
+            for f in re.split(r'[，,;；、\s]+', r['fees']):
+                if f.strip():
+                    roles.append(('费用名称', f.strip()))
+            for role, k in roles:
+                keys.setdefault(k, []).append((r, role))
+
+        for k, hits in keys.items():
+            by_row = {}                # 行号 → (记录, [角色…])，同一行只列一次
+            for r, rl in hits:
+                by_row.setdefault(r['row'], (r, []))[1].append(rl)
+            if len(by_row) < 2:
+                continue               # 同一行里"编号=名称""费用名=三级名"是正常写法
+            where = '；'.join(
+                f"第{rw}行（{'、'.join(rls)}：{r['path']}）"
+                for rw, (r, rls) in sorted(by_row.items()))
+            kinds = {rl for _, rl in hits}
+            if kinds == {'三级科目名'}:
+                out.append(f"① {k} 被 {len(by_row)} 行的三级科目名重复使用 —— {where}。"
+                           f"程序按名称只认最后一行，前面那些行在报表里永远不会出现。")
+            elif kinds == {'科目编号'}:
+                out.append(f"③ 编号 {k} 被 {len(by_row)} 行共用 —— {where}。"
+                           f"填在“预算编码”列只认最先出现的一行，"
+                           f"填在“预算科目”列只认最后一行，两列结果会不一致。")
+            else:
+                tail = "同一串字在不同行上指两个科目，明细数据里写它会归到后面那一行。"
+                if '科目编号' in kinds:
+                    tail = ("同一串字在不同行上指两个科目：明细数据里写它会归到后面"
+                            "那一行（名称表后者覆盖），写进“预算编码”列则归到前面"
+                            "那一行（编号表先出现优先）。")
+                out.append(f"② {k} 被 {len(by_row)} 行当成匹配键重复使用 —— {where}。"
+                           + tail)
+
+        # ④ 死行：名称键、编号键、费用名键任何一条路都走不到的行
+        # （索引里看得见，程序永远匹配不上，也不报错）
+        reach = set(self._subj_map.values()) | set(self._code_map.values())
+        for r in recs:
+            if not (r['l1'] and r['l2'] and r['l3']):
+                out.append(f"④ 第{r['row']}行填得不完整（{r['path']}）："
+                           f"一级/二级/三级科目都要有值，否则程序读不进去这一行，"
+                           f"永远匹配不上（一级/二级按表格合并单元格往下延续即可）。")
+                continue
+            if r['tup'] not in reach:
+                out.append(f"④ 第{r['row']}行是死行（{r['path']}）：名称和编号"
+                           f"都被别的行占用了，没有任何一条路能匹配到这一行，"
+                           f"报表里永远不会出现。")
+        return out
 
     def add_subject(self, expense_name, l1, l2, l3, code, note='', ctrl=''):
         """确认后新增一条科目映射（预留接口，当前 GUI 流程走 save_indexes 直接写表）"""
@@ -452,7 +740,8 @@ class IndexManager:
             cur = str(df.at[idx, '费用名称']).strip()
             names = {x for x in re.split(r'[，,;；、\s]+', cur) if x} if cur else set()
             if fee_name not in names:
-                df.at[idx, '费用名称'] = cur + ('，' + fee_name if cur else fee_name)
+                # 多个费用名用空格隔开（2026-08-20 起规范；顿号等旧数据仍兼容解析）
+                df.at[idx, '费用名称'] = cur + (' ' + fee_name if cur else fee_name)
         self.save_indexes()   # 写盘后自动重建映射缓存
         return True
 
@@ -464,37 +753,28 @@ class IndexManager:
 
     def classify_subject(self, expense_name, budget_subj='', budget_code=''):
         """明细行 → (l1,l2,l3,code,note,ctrl) 或 None
-        匹配优先级：预算编码 > 预算科目 > 费用名称（精确匹配优先，再包含匹配）"""
+        匹配规则：全部精确匹配（2026-08-20 起删除包含/子串匹配——子串规则太宽泛，
+        写法不一致的费用必须走问题窗口手动归属，不自动猜）。
+        优先级：预算编码 > 预算科目 > 费用名称"""
         def exact(v):
             v = str(v).strip()
             if v:
                 return self._subj_map.get(v)
             return None
 
-        def contains(v, use_code=False):
-            v = str(v).strip()
-            if not v:
-                return None
-            src = self._code_map if use_code else self._subj_map
-            cands = [(len(k), val) for k, val in src.items() if k and (k in v or v in k)]
-            if cands:
-                cands.sort(key=lambda x: -x[0])
-                return cands[0][1]
-            return None
-
         # 1) 预算编码精确匹配科目编号
         bc = str(budget_code).strip()
         if bc and bc in self._code_map:
             return self._code_map[bc]
-        # 2) 预算科目匹配三级科目名/费用名
+        # 2) 预算科目精确匹配三级科目名/费用名
         bs = str(budget_subj).strip()
         if bs:
-            r = exact(bs) or contains(bs)
+            r = exact(bs)
             if r:
                 return r
-        # 3) 费用名称匹配三级科目名/费用名
+        # 3) 费用名称精确匹配三级科目名/费用名
         if expense_name:
-            r = exact(expense_name) or contains(expense_name)
+            r = exact(expense_name)
             if r:
                 return r
         return None
@@ -546,7 +826,10 @@ class Analyzer:
     def __init__(self, index: IndexManager):
         self.index = index
         self.matched_rows = []            # (idx, 部门, 小组, l1,l2,l3,code)
-        self.unmatched_subjects = {}      # 费用名 → {count, amount, depts}
+        # 归堆键 unmatched_key(...)：('编号',编号) 或 ('科目',预算科目,费用名)
+        # 值：{count,amount,depts,by_month,rows, expense,budget_subj,budget_code,names}
+        # names = 整堆出现过的 费用名称+预算科目，归属时全记进索引
+        self.unmatched_subjects = {}
         self.unmatched_depts = {}         # 组织 → {count, amount, sample}
         self.month_dept = defaultdict(lambda: [0.0, 0])  # (月,部门) → [金额, 笔数]
         self.group_ledger = defaultdict(float)   # (月,部门,小组,l1,l2,l3) → 金额
@@ -603,13 +886,26 @@ class Analyzer:
 
             if subj_info is None:
                 info = self.unmatched_subjects.setdefault(
-                    expense, {'count': 0, 'amount': 0.0, 'depts': set(),
-                              'by_month': defaultdict(lambda: [0.0, 0])})
+                    unmatched_key(expense, bsubj, bcode),
+                    {'count': 0, 'amount': 0.0, 'depts': set(),
+                     'by_month': defaultdict(lambda: [0.0, 0]), 'rows': [],
+                     # 首现行的三列原值：界面显示名就取它
+                     'expense': expense, 'budget_subj': bsubj,
+                     'budget_code': bcode,
+                     # 整堆出现过的 费用名称+预算科目（不只是首行）——归属时全记进索引
+                     'names': []})
                 info['count'] += 1
                 info['amount'] += amount
                 info['depts'].add(big_group)
                 info['by_month'][month][0] += amount
                 info['by_month'][month][1] += 1
+                for _nm in (expense, bsubj):      # 同编号一堆可能挂着好几种费用名
+                    if _nm and _nm not in info['names']:
+                        info['names'].append(_nm)
+                # 源数据位置：(行号, 月份, 组织, 金额元, 费用名称, 预算科目, 预算编码)
+                # 行号口径同 bad_rows = 源表 Excel 1 基行号
+                info['rows'].append((int(idx) + 2, month, big_group, amount,
+                                     expense, bsubj, bcode))
                 # 未匹配科目：照常计入预览统计（不跳过）
 
             # 全部行都计入月度/部门汇总（含未匹配科目的行）
@@ -672,13 +968,26 @@ class Analyzer:
 
             if subj_info is None:
                 info = self.unmatched_subjects.setdefault(
-                    expense, {'count': 0, 'amount': 0.0, 'depts': set(),
-                              'by_month': defaultdict(lambda: [0.0, 0])})
+                    unmatched_key(expense, bsubj, bcode),
+                    {'count': 0, 'amount': 0.0, 'depts': set(),
+                     'by_month': defaultdict(lambda: [0.0, 0]), 'rows': [],
+                     # 首现行的三列原值：界面显示名就取它
+                     'expense': expense, 'budget_subj': bsubj,
+                     'budget_code': bcode,
+                     # 整堆出现过的 费用名称+预算科目（不只是首行）——归属时全记进索引
+                     'names': []})
                 info['count'] += 1
                 info['amount'] += amount
                 info['depts'].add(big_group)
                 info['by_month'][month][0] += amount
                 info['by_month'][month][1] += 1
+                for _nm in (expense, bsubj):      # 同编号一堆可能挂着好几种费用名
+                    if _nm and _nm not in info['names']:
+                        info['names'].append(_nm)
+                # 源数据位置：(行号, 月份, 组织, 金额元, 费用名称, 预算科目, 预算编码)
+                # 行号口径同 bad_rows = 源表 Excel 1 基行号
+                info['rows'].append((int(idx) + 2, month, big_group, amount,
+                                     expense, bsubj, bcode))
                 continue
 
             l1, l2, l3, code, note, ctrl = subj_info
@@ -821,11 +1130,143 @@ class ReportGenerator:
                     return os.path.join(self.budget_dir, f)
         return None
 
-    # ── 读预算文件：返回 (三级→[12月预算,累计], 科目行列表[(l1,l2,l3,code,note,ctrl)]) ──
-    def _read_budget(self, budget_file):
+    # ── 预算表定位：文件里读哪一张工作表 ──
+    # 预算文件可能带封面/填写要求/多部门残留等辅助表，预算表不一定是第 1 张。
+    # 规则（2026-09-09 用户拍板：先滤隐藏表、再关键词匹配）：
+    #   ① 过滤隐藏工作表 —— python_calamine 的 sheets_metadata.visible
+    #      随开表一并返回（Hidden/VeryHidden 排除），零额外开销；
+    #   ② 在可见表里找带模板表头"一级科目/二级科目/三级科目"的第 1 张表
+    #      （该表头行是预算模板特征，封面/填写要求/汇总/明细都没有；
+    #       只前 10 行探测，命中即返回，不解析多余大表）；
+    #   ③ 全部找不到退回旧行为——直接读第 1 张表（老文件行为不变、不崩；
+    #      旧版 calamine 没有 sheets_metadata 时等同"全部可见 + 表头匹配"）。
+    def _budget_sheet_data(self, budget_file):
+        """定位并返回 (预算表内容, 是否命中模板表)。
+
+        matched=False 说明文件里没有任何可见表带模板表头（预算表被隐藏、
+        或文件格式不是预算模板）——此时返回第 1 张表内容兜底（老行为），
+        但由调用方用 matched 决定是否向用户提示文件结构问题。
+        """
         wb = CalamineWorkbook.from_path(budget_file)
-        sheet = wb.get_sheet_by_index(0)
-        data = sheet.to_python(skip_empty_area=False)
+        count = len(wb.sheet_names)
+        metas = getattr(wb, 'sheets_metadata', None)
+        if metas is not None and len(metas) == count:
+            # 排除式判定：str(枚举)='SheetVisibleEnum.Hidden/VeryHidden/Visible'，
+            # 只有隐藏类含 'Hidden'（不能用 'Visible' in ... —— 类名本身含 Visible，
+            # 会放行所有表）；未知形态一律按可见处理
+            order = [i for i, m in enumerate(metas)
+                     if 'Hidden' not in str(getattr(m, 'visible', ''))]
+        else:
+            order = list(range(count))
+        for i in order:
+            data = wb.get_sheet_by_index(i).to_python(skip_empty_area=False)
+            if self._is_budget_sheet(data):
+                return data, True
+        return wb.get_sheet_by_index(0).to_python(skip_empty_area=False), False
+
+    @staticmethod
+    def _is_budget_sheet(data):
+        """预算模板特征：前 10 行里有一行 A/B/C 同时是 一级科目/二级科目/三级科目"""
+        for row in data[:10]:
+            if len(row) >= 3 and str(row[0]).strip() == '一级科目' \
+                    and str(row[1]).strip() == '二级科目' \
+                    and str(row[2]).strip() == '三级科目':
+                return True
+        return False
+
+    @staticmethod
+    def _budget_data_is_empty(data):
+        """预算表内容是否为空（体检用）：模板科目数据行（第 7 行起）的
+        12 个月预算列 + 本年累计列（E..Q，0 基列 4..16）没有任何非零数值。
+        空白、0、0.0、'-' 都算没填（生成时显示 '-'）；只填了部分月份的
+        不算空。收入行（B 列第 3 行）是收入不是费用预算，不参与判断。
+        """
+        for row in data[6:]:
+            for v in row[4:17]:
+                if v is None:
+                    continue
+                if isinstance(v, (int, float)):
+                    if float(v) > 0:
+                        return False
+                else:
+                    s = str(v).strip()
+                    if s and s not in ('0', '0.0', '-'):
+                        try:
+                            if float(s) > 0:
+                                return False
+                        except ValueError:
+                            continue   # 文本（说明等）不算预算数
+        return True
+
+    # ── 预算文件体检（预览问题窗口三级提示用，不阻止生成）──
+    #   正常    → None
+    #   no_file → 找不到预算文件（预算文件夹里没有 编号-部门名称.xlsx）
+    #   no_match→ 有文件，但可见表里没有一张带模板表头（表被隐藏/格式不对）
+    #   empty   → 命中预算表，但预算数值格无任何非零数（部门今年没编预算）
+    def budget_check(self, dept_name, dept_code='', index=None):
+        """预算文件体检（预览用）：返回 (问题代码, 索引里没有的科目名列表)
+
+        问题代码：'no_file' 没找到文件 / 'no_match' 找不到预算表 /
+        'empty' 预算表没填数 / None 正常（与旧 budget_issue 同口径）。
+        第二个返回值供"预算文件里有、科目索引里没有的科目"提醒用
+        （2026-10-13 用户要求：只提醒，不阻断生成，也不自动建科目）。"""
+        if not os.path.isdir(self.budget_dir):
+            return 'no_file', []
+        bf = self._find_budget_file(dept_name, dept_code)
+        if not bf:
+            return 'no_file', []
+        try:
+            data, matched = self._budget_sheet_data(bf)
+        except Exception:
+            return 'no_match', []
+        if not matched:
+            return 'no_match', []
+        unknown = self._unknown_subjects(data, index) if index is not None else []
+        if self._budget_data_is_empty(data):
+            return 'empty', unknown
+        return None, unknown
+
+    def _unknown_subjects(self, data, index):
+        """预算表里出现、科目索引里查不到的科目名（去重、保持出现顺序）
+
+        取名字的口径与 summary_norm_key 一致：明细行取三级科目，平铺行取
+        一级科目，本身行取二级科目；合计行/小计行/尾部行/说明文字不算科目。
+        判"查得到"用 classify_subject（编号优先、名称其次），与生成时同一套。
+        """
+        out = []
+        for (l1, l2, l3, code, _vals) in self._budget_rows_from_data(data, index):
+            if not l1 or is_budget_tail(l1, l3) or is_note_text(l1):
+                continue
+            if l3 == '小计':
+                continue
+            if not l2:
+                name = l1                       # 平铺行（只写一级，如 低值易耗品）
+            elif l2 == l1 and (not l3 or l3 == l1):
+                name = l1                       # 平铺行（B/C 填一级名）
+            elif l3 and l3 != l2:
+                name = l3                       # 明细行
+            elif not l3 and l2.endswith('合计'):
+                continue                        # 合计行（管理费用合计），不是科目
+            else:
+                name = l2                       # 本身行（C 空或 C==B）
+            name = str(name).strip()
+            if not name or is_note_text(name):
+                continue
+            if index.classify_subject(name, name, code):
+                continue                        # 索引里有（按编号或名称）
+            if name not in out:
+                out.append(name)
+        return out
+
+    def budget_issue(self, dept_name, dept_code=''):
+        """兼容旧调用：只取问题代码"""
+        return self.budget_check(dept_name, dept_code)[0]
+
+    # ── 读预算文件：返回 (三级→[12月预算,累计], 科目行列表[(l1,l2,l3,code,note,ctrl)]) ──
+    # index：科目索引（可选）。传了就用来纠正"只写了三级科目的行"的层级
+    #        （见下面孤儿行那段注释），不传就按老规则前向填充。
+    def _read_budget(self, budget_file, index=None):
+        data, _ = self._budget_sheet_data(budget_file)
         budget = {}
         subjects = []   # 预算文件的科目行（按模板行结构，含层级）
         # 本年预计收入：模板第3行（0基第2行）第2列，单位万元（该行第17列注明"单位：万元"）
@@ -839,6 +1280,7 @@ class ReportGenerator:
         seen = set()
         cur_l1 = ''
         cur_l2 = ''
+        in_tail = False   # 读到"总计"行后置真：科目区结束（2026-10-13）
         # R 列（0-based 17）"费用占收入比"：预算文件只在合计/小计行填值
         # （如"管理费用合计"行 0.02086、"办公费小计"行 56.535），这些行
         # l3 为空或"小计"，下面会被跳过——先在这里把 R 值留下，生成时
@@ -857,6 +1299,14 @@ class ReportGenerator:
                 l2 = str(row[1]).strip() if len(row) > 1 and row[1] else ''
                 l3 = str(row[2]).strip() if len(row) > 2 and row[2] else ''
                 code = str(row[3]).strip() if len(row) > 3 and row[3] else ''
+                # 尾部边界（2026-10-13）：读到"总计"即科目区结束，之后只认
+                # 销售收入/费用占收入比 两行本身（数值要照搬），表尾手写的
+                # 说明文字与零散行一律不当科目读
+                if is_budget_tail(l1, l3):
+                    in_tail = True
+                elif in_tail or (not l2 and not l3 and is_note_text(l1)):
+                    continue
+                raw_l1, raw_l2 = l1, l2   # 填充前的一级/二级（判孤儿行用）
                 # 合并单元格：一级/二级前向填充
                 # 新一级区块出现时二级上下文重置：避免上一段的二级名
                 # 污染本区块的平铺科目（如 税金/佣金 这类 l2 为空的科目）
@@ -869,6 +1319,19 @@ class ReportGenerator:
                     cur_l2 = l2
                 else:
                     l2 = cur_l2
+                # 只写了三级科目的行（2026-10-13）：模板缺了一整段科目、被
+                # 手工补在某个区块下面时（如 24-集采中心 把"佣金"补在
+                # 固定资产区块里），前向填充会把它认成该区块的子科目，
+                # 于是生成 "固定资产/其他固定资产/佣金"，索引里独立的
+                # 佣金(编号39)反被顶掉。该名称在科目索引里有定义时层级
+                # 以索引为准（行定义以索引为准，同 _merge_budget_by_code）；
+                # 索引里没有才保持继承来的层级。实测全量 1094 个这种行里
+                # 只有 2 行（集采中心/44-产品开发中心的佣金）会因此改变，
+                # 其余（如 管理费用/业务招待费/住宿交通费）本来就一致。
+                if index is not None and not raw_l1 and not raw_l2 and l3:
+                    info = index.subject_info(l3)
+                    if info and info[0] and info[1]:
+                        l1, l2 = info[0], info[1]
                 if len(row) > COL_RATIO and row[COL_RATIO] is not None:
                     rvs = str(row[COL_RATIO]).strip()
                     if rvs:
@@ -951,6 +1414,64 @@ class ReportGenerator:
                     break
         return budget, subjects, income, budget_ratio, l1_ratio, l2_ratio, sum_budget
 
+    # ── 国内汇总表：预算文件行序列（保留全部行，含合计/小计/平铺/尾部）──
+    # 与 _read_budget 同一套 l1/l2 前向填充与取值规则，但逐行保留（不按类型
+    # 分进 dict），供汇总表的"行并集"使用；vals13=[12个月+本年累计]，
+    # 文件空白月份保留 None（生成时留空）
+    # code：D 列"序号"（实际是科目索引的科目编号，如 0101/2001；也可能填科目
+    # 名/费用名）——汇总表按编号匹配同一科目用（2026-09-10），无编号为 ''
+    def _read_budget_rows(self, budget_file, index=None):
+        data, _ = self._budget_sheet_data(budget_file)
+        return self._budget_rows_from_data(data, index)
+
+    def _budget_rows_from_data(self, data, index=None):
+        """预算表内容 → 行序列（不重读文件；供 _read_budget_rows 与体检复用）"""
+        rows = []
+        cur_l1 = ''
+        cur_l2 = ''
+        in_tail = False   # 读到"总计"行后置真：科目区结束（2026-10-13）
+        for row in (data[6:] if data and len(data) >= 8 else []):
+            if not any(row):
+                continue
+            l1 = str(row[0]).strip() if row[0] else ''
+            l2 = str(row[1]).strip() if len(row) > 1 and row[1] else ''
+            l3 = str(row[2]).strip() if len(row) > 2 and row[2] else ''
+            code = str(row[3]).strip() if len(row) > 3 and row[3] else ''
+            # 尾部边界（2026-10-13）：读到"总计"即科目区结束，之后只认
+            # 销售收入/费用占收入比 两行本身，表尾的说明文字与零散行不读
+            if is_budget_tail(l1, l3):
+                in_tail = True
+            elif in_tail or (not l2 and not l3 and is_note_text(l1)):
+                continue
+            raw_l1, raw_l2 = l1, l2   # 填充前的一级/二级（判孤儿行用）
+            # 合并单元格：一级/二级前向填充（新一级区块出现时二级上下文重置）
+            if l1:
+                cur_l1 = l1
+                cur_l2 = ''
+            else:
+                l1 = cur_l1
+            if l2:
+                cur_l2 = l2
+            else:
+                l2 = cur_l2
+            # 只写了三级科目的行：层级以科目索引为准（2026-10-13，
+            # 同 _read_budget 里那段注释——集采中心佣金被填到固定资产下）
+            if index is not None and not raw_l1 and not raw_l2 and l3:
+                info = index.subject_info(l3)
+                if info and info[0] and info[1]:
+                    l1, l2 = info[0], info[1]
+            if not l1 and not l2 and not l3:
+                continue
+            vals = []
+            for c in range(COL_BUDGET_START, COL_BUDGET_TOTAL + 1):
+                v = row[c] if c < len(row) else None
+                try:
+                    vals.append(float(v) if v is not None and str(v).strip() != '' else None)
+                except (ValueError, TypeError):
+                    vals.append(None)
+            rows.append((l1, l2, l3, code, vals))
+        return rows
+
     # 部门编号：部门索引中 小组名==部门名 的那一行（该行编号即部门编号）；
     # 预览时检查预算文件是否齐全也用同一个取法
     def _dept_code(self, analyzer, dept_name):
@@ -1005,7 +1526,8 @@ class ReportGenerator:
         if bf:
             try:
                 (budget, budget_subjects, income, budget_ratio,
-                 l1_ratio, l2_ratio, sum_budget) = self._read_budget(bf)
+                 l1_ratio, l2_ratio, sum_budget) = self._read_budget(
+                    bf, index=analyzer.index)
             except Exception as e:
                 print(f"  [预算] {dept_name} 读取失败: {e}")
         else:
@@ -1014,7 +1536,7 @@ class ReportGenerator:
         # ════════════════════════════════════════════
         # Sheet1 费用执行
         # ════════════════════════════════════════════
-        ws1 = wb.add_worksheet("2026费用执行")
+        ws1 = wb.add_worksheet(f"{year_month[:4]}费用执行")
         self._write_sheet1(ws1, dept_name, year_month, analyzer, actual,
                            budget, budget_subjects, income, budget_ratio,
                            l1_ratio, l2_ratio, sum_budget, fmts)
@@ -1048,6 +1570,8 @@ class ReportGenerator:
                                  'border': 1, 'font_name': '宋体'})
         fmt_code = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
                                    'border': 1, 'font_name': 'Times New Roman'})
+        # 数值格式只控制显示（两位小数）；写入单元格的是原始数据（写表前仅
+        # round 10 去浮点噪声，不截断真实位数——公式栏可见完整值）
         fmt_num = wb.add_format({'font_size': 12, 'align': 'right', 'valign': 'vcenter',
                                   'border': 1, 'num_format': '0.00', 'font_name': 'Times New Roman'})
         fmt_rate = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
@@ -1494,7 +2018,8 @@ class ReportGenerator:
                         wr(r, bc, '', fmts['gray_num'])
                     continue
                 if b:
-                    wr(r, bc, round(b, 2), num_fmt)
+                    # 写原值不截断位数（round 10 只除浮点累加噪声，保留实际位数）
+                    wr(r, bc, round(b, 10), num_fmt)
                 else:
                     wr(r, bc, 0, acct0)
             # 决算列只到生成月份（实际金额+完成率），未到月份不生成；
@@ -1504,7 +2029,7 @@ class ReportGenerator:
                 b = bval(i, ym)
                 a = month_amt(keys, ym)
                 if a:
-                    wr(r, ac, round(a, 2), num_fmt)
+                    wr(r, ac, round(a, 10), num_fmt)
                     wr(r, ac + 1, round(a / b, 4) if b else '', rate_fmt)
                 elif b:
                     # 预算有金额但实际没有发生：实际金额置 0（会计格式显示"-"），
@@ -1523,7 +2048,7 @@ class ReportGenerator:
             if b_total is None:
                 wr(r, COL_BUDGET_TOTAL, '', fmts['gray_num'])
             elif b_total:
-                wr(r, COL_BUDGET_TOTAL, round(b_total, 2), fmts['gray_num'])
+                wr(r, COL_BUDGET_TOTAL, round(b_total, 10), fmts['gray_num'])
             else:
                 wr(r, COL_BUDGET_TOTAL, 0, fmts['acct_gray'])
             # R列（费用占收入比）灰色背景：预算文件有该行占比值则照搬，
@@ -1536,7 +2061,7 @@ class ReportGenerator:
                 wr(r, COL_RATIO, '', fmts['gray_num'])
             # 本年累计（实际）：所有行无值置0显示"-"；累计完成率：置0行显示"-"，灰行灰底空
             if a_total:
-                wr(r, cum_c, round(a_total, 2), num_fmt)
+                wr(r, cum_c, round(a_total, 10), num_fmt)
                 wr(r, cum_r_c, round(a_total / b_total, 4) if b_total else '', rate_fmt)
             elif b_total:
                 # 全年预算有金额但实际为 0：本年累计金额置 0，累计完成率显示 0%
@@ -1728,7 +2253,9 @@ class ReportGenerator:
 
         for l1 in sorted(l1_map.keys(), key=l1_key):
             l2s = l1_map[l1]
-            has_l2 = any(l2 and l2 != l1 for l2 in l2s.keys())
+            # 一级只作分类：一级下只要有二级键（含默认同名二级）即纯分类，
+            # 一级本身不再是科目（新增一级时已强制建默认二级）
+            has_l2 = any(l2 for l2 in l2s.keys())
             if not has_l2:
                 for l2, items in l2s.items():
                     for (l3, code, note, ctrl, remark) in items:
@@ -1960,20 +2487,20 @@ class ReportGenerator:
                         if v is not None:
                             # 文件值原样写（0 用财务格式显示"-"）
                             if v:
-                                wr(r, bc, round(v, 2), fmts['gray_num_bold'])
+                                wr(r, bc, round(v, 10), fmts['gray_num_bold'])
                             else:
                                 wr(r, bc, 0, fmts['acct_gray_bold'])
                     vq = sales_budget[12] if len(sales_budget) > 12 else None
                     if vq is not None:
                         if vq:
-                            wr(r, COL_BUDGET_TOTAL, round(vq, 2), fmts['gray_num_bold'])
+                            wr(r, COL_BUDGET_TOTAL, round(vq, 10), fmts['gray_num_bold'])
                         else:
                             wr(r, COL_BUDGET_TOTAL, 0, fmts['acct_gray_bold'])
                 elif income:
                     for i, (ym, label) in enumerate(self.MONTH_LABELS):
                         bc, ac = self.MONTH_COLS[ym]
-                        wr(r, bc, round(income / 12, 2), fmts['gray_num_bold'])
-                    wr(r, COL_BUDGET_TOTAL, round(income, 2), fmts['gray_num_bold'])
+                        wr(r, bc, round(income / 12, 10), fmts['gray_num_bold'])
+                    wr(r, COL_BUDGET_TOTAL, round(income, 10), fmts['gray_num_bold'])
                 gray_fill(r)   # 其余无值格灰底铺底
                 r += 1
             else:  # ratio
@@ -2044,13 +2571,21 @@ class ReportGenerator:
         ws.set_column(cum_c, cum_r_c, 10)
 
     def dept_detail(self, dept_name, analyzer, df_clean):
+        """该部门名下全部组织的明细行（原始列原样复制，含未匹配科目的行）
+
+        ⚠️ 组织必须按**源表"费用承担组织"的原始值**判定归属，不能拿账本里的"小组名"去
+        套：部门索引里"部门本身"那行的 编号 与 小组名 不同（如 编号 01 / 小组 第一事业部），
+        源表里写的是编号 01 —— 只按小组名过滤，整个"部门公共"部分会整批漏掉
+        （2026-09-10 修：全部门共漏 4019 行）。
+        这里逐行走 classify_dept，跟账本用的是同一套映射，口径与 Sheet1/Sheet2 一致。"""
         orgs = set()
-        for (m, d, g, l1, l2, l3) in analyzer.group_ledger:
-            if d == dept_name:
-                orgs.add(g)
+        for o in df_clean['_org'].astype(str).str.strip().unique():
+            di = analyzer.index.classify_dept(o)
+            if di and di[0] == dept_name:
+                orgs.add(o)
         if not orgs:
             return None
-        mask = df_clean['_org'].isin(orgs)
+        mask = df_clean['_org'].astype(str).str.strip().isin(orgs)
         return df_clean[mask].copy()
 
     def generate_all(self, analyzer, df_clean, months, target_month=None):
@@ -2070,6 +2605,511 @@ class ReportGenerator:
             fp = self.generate(dept, target_month, analyzer, detail)
             results.append((dept, fp))
         return results
+
+    # ── 国内汇总表（当月版 + 累计版）──
+    # 参照模板 "(累计)0-2025年费用预算执行情况表 - 国内汇总-2605.xlsx"（用户已清理，
+    # 表格整体左移从 A 列起，无残留列）：
+    #   标题 A1:H2 合并，I1=期间（当月 '期间：2605'，累计 '期间：2512-2605'），I3=单位：万元
+    #   row5 表头1：A 一级科目 | B 二级科目 | C 三级科目 | D:G 汇总（预算|实际|完成率|原因）
+    #     | H 起每部门 3 列（部门名跨 3 列合并）；row6 表头2：每 3 列一组 预算金额|实际金额|实际/预算
+    #   数据 row7 起：行结构 = 各部门预算文件行并集（合计/小计行在前，l1/l2 前向填充，
+    #   首现顺序去重）**+ 补"有账无行"的索引科目行（2026-09-11 加，见下）**；
+    #   当月版 C 列补名（租赁费|租赁费、税金|税金|税金，照模板当月版），
+    #   累计版 C 列照文件原样（照模板累计版）
+    #   纵向合并按块动态算（不写死行号）：A 列同一级连续块、B 列小计块（小计行起连续同二级），
+    #   合计行 B:C 横向合并；尾部固定行：总计/销售收入/费用占收入比/注/前提条件说明/1.0-3.0/制表人/日期
+    # 数据规则：预算 = 各部门预算文件（并行读）；当月版取当月列，累计版财务年首列→当月列
+    # 逐列求和（预算文件"本年累计"列是一整年，不能用）；实际 = dept_ledger（元→万元），
+    # 当月版取当月、累计版取财务年内 ≤ 当月；汇总列 = 各部门之和；完成率 = 实际/预算
+    # （预算空或 0 → 留空，同模板 IFERROR）；合计/小计/本身/平铺行实际 = 其下明细实际之和
+    # 补行规则（2026-09-11 用户拍板）：行并集里连这个一级科目块都没有、但账本里
+    # 有金额的索引科目 → 补一行（预算列空、只有实际），放数据区最后、总计之前；
+    # 当月版/累计版各看各的窗口，行数可能不同
+    def generate_summary(self, analyzer, months, target_month=None, selected_depts=None):
+        if not months or not selected_depts:
+            return None
+        if target_month is None:
+            target_month = months[-1][0]
+        if analyzer.dept_ledger:
+            self._fiscal_months_from(min(analyzer.dept_ledger)[0])
+        m_idx = next((i for i, (ym, _) in enumerate(self.MONTH_LABELS) if ym == target_month),
+                     len(self.MONTH_LABELS) - 1)
+        fiscal_start = self.MONTH_LABELS[0][0]
+        # 部门顺序：照部门索引表行序（用户 2026-08-14 要求，不按名称/编号排序）；
+        # 索引表外的部门（勾选中出现的其他组织名）排最后
+        dept_order = {}
+        ddf = analyzer.index.dept_df
+        if ddf is not None and not ddf.empty:
+            for i, nm in enumerate(sc(ddf['部门'])):
+                if nm not in dept_order:
+                    dept_order[nm] = i
+        depts = sorted((d for d in selected_depts
+                        if not any(k in d for k in SKIP_ORG_KEYWORDS)),
+                       key=lambda d: dept_order.get(d, 10 ** 9))
+        if not depts:
+            return None
+
+        # 并行读各部门预算文件行（找不到预算文件 → 空行序列，该部门预算列全空）
+        def read_budget(d):
+            bf = self._find_budget_file(d, self._dept_code(analyzer, d))
+            try:
+                return self._read_budget_rows(bf, index=analyzer.index) if bf else []
+            except Exception:
+                return []
+        with ThreadPoolExecutor(max_workers=min(8, len(depts))) as ex:
+            rows_by_dept = dict(zip(depts, ex.map(read_budget, depts)))
+
+        # 行并集：按归一化键首现顺序去重（summary_norm_key 归一文件间形状差异，
+        # 取值保留第一个出现部门的文件值）。跨形状合并：同一 (l1,l2) 组已出现
+        # 明细形状（如信息部"运杂费|其他运杂费"）后，别的文件把该组写成
+        # 本身行（六部"运杂费|运杂费"）时并入该组、不另起一行（照模板行结构）。
+        # 尾部固定行（总计/销售收入/费用占收入比/注/前提条件说明/1.0-3.0）
+        # 不参与数据区，单独按固定位置写
+        TAIL_L1 = {'总计', '销售收入', '费用占收入比', '1.0', '2.0', '3.0'}
+
+        def is_tail(l1, l2, l3):
+            # 2026-10-13：尾部判定改用统一口径——总计/销售收入/费用占收入比，
+            # 以及各种写法的说明文字（"1、…"/"1. …"/"（1）…"，老的集合只认
+            # '1.0'-'3.0' 这种带点的写法，顿号写法会漏进来）
+            if l1 in TAIL_L1 or is_budget_tail(l1, l3):
+                return True
+            return not l2 and not l3 and is_note_text(l1)
+
+        # 行键：明细行先按科目编号对到科目索引（同物异名归一，2026-09-10 用户拍板），
+        # 对不上再退回名称归一化键 summary_norm_key
+        def row_key(l1, l2, l3, code):
+            """预算文件一行 → (行并集键, 账本三元组或 None)
+
+            明细行能解析到科目索引时（编号优先、其次三级科目名/费用名，与
+            classify_subject 同一套映射），键用索引三元组归一——预算文件按
+            "费用名称"写（国内邮递费）、账本按索引"三级科目名"记（国内快递费）
+            的同一科目因此并成一行、实际金额直接对上；索引里没有的编号/名称、
+            以及小计/合计/平铺/本身行仍用名称归一化键。"""
+            nk = summary_norm_key(l1, l2, l3)
+            if nk[2] and nk[2] != '小计':                 # 明细行
+                tup = analyzer.index.classify_subject(l3, l3, code)
+                if tup and (tup[0], tup[1]) == (l1, l2):
+                    return summary_norm_key(tup[0], tup[1], tup[2]), tup[:3]
+            return nk, None
+
+        merged, seen = [], set()
+        grp_has_detail = set()       # 已出现明细形状的 (l1,l2) 组
+        for d in depts:
+            for r in rows_by_dept[d]:
+                key, triple = row_key(r[0], r[1], r[2], r[3])
+                if key in seen:
+                    continue
+                gk = (key[0], key[1])
+                if key[2] == '' and key[1] and gk in grp_has_detail:
+                    continue          # 同组已有明细形状：本身行并入，不另起一行
+                seen.add(key)
+                if key[2] and key[2] != '小计':
+                    grp_has_detail.add(gk)
+                merged.append((key[0], key[1], key[2], r[4], triple))
+        data_rows = [r for r in merged if not is_tail(r[0], r[1], r[2])]
+        # 组唯一行（该 (l1,l2) 组在数据区只有一行）：预算/实际查询兜底用
+        grp_only = {k for k, c in Counter((r[0], r[1]) for r in data_rows).items()
+                    if c == 1}
+
+        # 实际（元→万元）：(部门, l1, l2, l3) → 当月（m==target_month）/
+        # 财务年内累计（fiscal_start<=m<=target_month）。两套分开聚合——
+        # 之前 "m == target or 累计区间" 用或条件导致当月版实际=累计实际，
+        # 当月版完成率虚高（用户 2026-08-14 指出）
+        dept_actual = defaultdict(lambda: defaultdict(float))      # 当月
+        dept_actual_cum = defaultdict(lambda: defaultdict(float))  # 累计
+        for (m, d, l1, l2, l3), amt in analyzer.dept_ledger.items():
+            if d not in depts:
+                continue
+            if m == target_month:
+                dept_actual[d][(l1, l2, l3)] += amt / 10000
+            if fiscal_start <= m <= target_month:
+                dept_actual_cum[d][(l1, l2, l3)] += amt / 10000
+
+        # ── 补"有账无行"的索引科目（2026-09-11 用户拍板 B 方案）──
+        # 汇总表的行结构只取各部门预算文件的行并集，没有部门报表那步"补索引科目"
+        # （见 _sheet1_line_items 的"再加科目索引中预算文件没有的科目"）。于是
+        # "账本里有金额、但所有预算文件都没有这个科目行"的费用在汇总表里无行可落：
+        # 明细行没有它，小计/合计行也来自并集、同样没有 → 这笔钱凭空消失。
+        # 实测（2608 数据）：第十五事业部 202605 一笔 1500 元"加工费"（科目索引
+        # 第 84 行、编号 36；29 个预算文件无一含该行）→ 累计版少 0.15 万、总计
+        # 8783.2611 万也对不上账本的 8783.41 万；当月版无差（钱不在当月）。
+        # 现在给它补一行：预算列空（预算文件里没这科目）、只有实际金额，
+        # 插在数据区最后、总计之前（用户拍板"数据区最后、总计之前"）。
+        # 当月版/累计版各看各的窗口，**行数可能不同**（用户拍板"只加到有金额的那一版"）。
+        present_l1 = {r[0] for r in data_rows}
+
+        def orphan_rows(actual):
+            """该窗口下"有金额、但行并集里连这个一级科目块都没有"的索引科目行"""
+            out = []
+            for (l1, l2, l3, code, note, ctrl) in analyzer.index.all_subjects():
+                if not l3 or l1 in present_l1:
+                    continue        # 块在并集里 → 合计/平铺/小计行已把它算进去，再补会重复计
+                if not any(m.get((l1, l2, l3)) for m in actual.values()):
+                    continue        # 这个窗口里没有金额 → 不补行
+                out.append((l1, l2, l3, None, (l1, l2, l3)))
+            return out
+
+        data_rows_mon = data_rows + orphan_rows(dept_actual)
+        data_rows_cum = data_rows + orphan_rows(dept_actual_cum)
+
+        def build_agg(actual):
+            """每部门预聚合：l2 组和 / l1 块和（明细/小计/本身/合计/平铺行实际查询 O(1)）
+            → d: (明细 dict, {(l1,l2): 组和}, {l1: 块和})"""
+            agg = {}
+            for d, m in actual.items():
+                l2s, l1s = defaultdict(float), defaultdict(float)
+                for (l1, l2, l3), v in m.items():
+                    l2s[(l1, l2)] += v
+                    l1s[l1] += v
+                agg[d] = (m, l2s, l1s)
+            return agg
+
+        dept_agg = build_agg(dept_actual)
+        dept_agg_cum = build_agg(dept_actual_cum)
+
+        def make_row_actual(agg):
+            def row_actual(d, l1, l2, l3, triple=None):
+                """一行在该部门的实际（万元）：明细=单科目；小计行=该二级组和；
+                本身行=该二级组和；合计行/平铺行=该一级块和。
+                注意账本 l2 是"管理费用"（无"合计"后缀），合计行 l2="管理费用合计"
+                查不到 l2s，必须走 l1s。
+                triple：该行按科目编号对到的索引三元组（明细行）——账本键就是它，
+                直接精确取数（2026-09-10 按编号匹配）；索引里没有的编号/名称行
+                triple=None，仍按名字取：组唯一明细行（如"运杂费|其他运杂费"）
+                账本里三级名可能不同（记在"运杂费|运杂费"）→ 查不到时兜底为该组实际"""
+                if d not in agg:
+                    return 0.0
+                m, l2s, l1s = agg[d]
+                if triple is not None:
+                    return m.get(triple, 0.0)        # 编号对上的明细行：精确取数
+                if l3 and l3 != '小计':
+                    v = m.get((l1, l2, l3), 0.0)
+                    if v == 0 and (l1, l2) in grp_only:
+                        return l2s.get((l1, l2), 0.0)
+                    return v
+                if not l2 and not l3:
+                    return l1s.get(l1, 0.0)          # 平铺行
+                if l3 == '小计':
+                    return l2s.get((l1, l2), 0.0)    # 小计行
+                if l2.endswith('合计'):
+                    return l1s.get(l1, 0.0)          # 合计行
+                return l2s.get((l1, l2), 0.0)        # 本身行
+            return row_actual
+
+        row_actual = make_row_actual(dept_agg)       # 当月版实际
+        row_actual_cum = make_row_actual(dept_agg_cum)  # 累计版实际
+
+        # 输出文件：与部门文件同批文件夹，前缀年份动态 = 预算最早年份~下一年
+        # （财务年起点年 fiscal_start[:4]，如 2025 → "25-26年"，见 _fiscal_months_from）
+        if not self._batch_dir:
+            os.makedirs(self._ensure_output_dir(target_month), exist_ok=True)
+        else:
+            os.makedirs(self._batch_dir, exist_ok=True)
+        budget_y0 = int(fiscal_start[:4])
+        filepath = os.path.join(
+            self._batch_dir or self._ensure_output_dir(target_month),
+            f"{budget_y0 % 100:02d}-{(budget_y0 + 1) % 100:02d}年费用预算执行情况表-国内汇总-{target_month[2:]}.xlsx")
+        if os.path.exists(filepath):
+            base, ext = os.path.splitext(filepath)
+            n = 1
+            while os.path.exists(f"{base}({n}){ext}"):
+                n += 1
+            filepath = f"{base}({n}){ext}"
+
+        wb = xlsxwriter.Workbook(filepath, {'strings_to_numbers': False})
+        try:
+            fmts = self._build_summary_formats(wb)
+            month_label = f"{int(target_month[:4]) % 100}年{int(target_month[4:])}月"
+            self._write_summary_sheet(
+                wb, fmts, depts, data_rows_mon, rows_by_dept, row_key, row_actual,
+                grp_only,
+                month_label + "费用预算执行情况汇总",
+                f"期间：{target_month[2:]}", m_idx, cumulative=False)
+            self._write_summary_sheet(
+                wb, fmts, depts, data_rows_cum, rows_by_dept, row_key, row_actual_cum,
+                grp_only,
+                month_label + "费用预算执行情况汇总-累计",
+                f"期间：{fiscal_start[2:]}-{target_month[2:]}", m_idx, cumulative=True)
+        finally:
+            wb.close()
+        return filepath
+
+    def _build_summary_formats(self, wb):
+        """国内汇总表样式（照模板）：标题隶书26、表头宋体12/11加粗、金额会计格式
+        （0 显示"-"）、完成率 '0%' 格式、总计行加粗。
+        灰色背景（同部门报表 GRAY='#D9D9D9'）：汇总列 D:G、每部门实际金额列、
+        含多三级科目的一级合计行、总计/销售收入/费用占收入比三行"""
+        GRAY = '#D9D9D9'
+        fmt_s_title = wb.add_format({'font_size': 26, 'align': 'center',
+                                     'valign': 'vcenter', 'font_name': '隶书'})
+        fmt_s_i1 = wb.add_format({'bold': True, 'font_size': 12, 'font_name': '宋体'})
+        fmt_s_i3 = wb.add_format({'font_size': 12, 'font_name': '宋体'})
+        fmt_s_h12 = wb.add_format({'bold': True, 'font_size': 12, 'align': 'center',
+                                   'valign': 'vcenter', 'border': 1, 'font_name': '宋体'})
+        fmt_s_h11 = wb.add_format({'bold': True, 'font_size': 11, 'align': 'center',
+                                   'valign': 'vcenter', 'border': 1, 'font_name': '宋体'})
+        fmt_s_dept = wb.add_format({'bold': True, 'font_size': 12, 'align': 'center',
+                                    'valign': 'vcenter', 'border': 1, 'font_name': 'Times New Roman'})
+        fmt_s_l1 = wb.add_format({'font_size': 12, 'align': 'left', 'valign': 'vcenter',
+                                  'border': 1, 'font_name': '宋体'})
+        fmt_s_l2 = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
+                                  'border': 1, 'font_name': '宋体'})
+        fmt_s_l3 = wb.add_format({'font_size': 12, 'align': 'left', 'valign': 'vcenter',
+                                  'border': 1, 'font_name': '宋体'})
+        # 金额：会计格式，0 显示"-"（模板同款）；文件空白月份留空不写
+        fmt_s_num = wb.add_format({'font_size': 12, 'align': 'right', 'valign': 'vcenter',
+                                   'border': 1, 'num_format': '_ * #,##0.00_ ;_ * \\-#,##0.00_ ;_ * "-"??_ ;_ @_ ',
+                                   'font_name': 'Times New Roman'})
+        fmt_s_rate = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
+                                    'border': 1, 'num_format': '0%', 'font_name': 'Times New Roman'})
+        fmt_s_rate_dept = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
+                                         'border': 1, 'num_format': '0%', 'font_name': '宋体'})
+        # 灰底变体（列/行灰色区域用；含空值格铺底）
+        fmt_s_num_gray = wb.add_format({'font_size': 12, 'align': 'right', 'valign': 'vcenter',
+                                        'border': 1, 'bg_color': GRAY,
+                                        'num_format': '_ * #,##0.00_ ;_ * \\-#,##0.00_ ;_ * "-"??_ ;_ @_ ',
+                                        'font_name': 'Times New Roman'})
+        fmt_s_rate_gray = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
+                                         'border': 1, 'bg_color': GRAY, 'num_format': '0%',
+                                         'font_name': 'Times New Roman'})
+        fmt_s_rate_dept_gray = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
+                                              'border': 1, 'bg_color': GRAY, 'num_format': '0%',
+                                              'font_name': '宋体'})
+        fmt_s_l2_gray = wb.add_format({'font_size': 12, 'align': 'center', 'valign': 'vcenter',
+                                       'border': 1, 'bg_color': GRAY, 'font_name': '宋体'})
+        # 总计行文字加粗；注/前提条件说明加粗无边框；制表人/日期普通无边框
+        fmt_s_bold = wb.add_format({'bold': True, 'font_size': 12, 'align': 'center',
+                                    'valign': 'vcenter', 'border': 1, 'font_name': '宋体'})
+        fmt_s_bold_gray = wb.add_format({'bold': True, 'font_size': 12, 'align': 'center',
+                                         'valign': 'vcenter', 'border': 1, 'bg_color': GRAY,
+                                         'font_name': '宋体'})
+        fmt_s_note = wb.add_format({'bold': True, 'font_size': 12, 'align': 'left',
+                                    'valign': 'vcenter', 'font_name': '宋体'})
+        fmt_s_tail = wb.add_format({'font_size': 12, 'align': 'left', 'valign': 'vcenter',
+                                    'font_name': '宋体'})
+        return {'title': fmt_s_title, 'i1': fmt_s_i1, 'i3': fmt_s_i3,
+                'h12': fmt_s_h12, 'h11': fmt_s_h11, 'dept': fmt_s_dept,
+                'l1': fmt_s_l1, 'l2': fmt_s_l2, 'l3': fmt_s_l3,
+                'num': fmt_s_num, 'rate': fmt_s_rate, 'rate_dept': fmt_s_rate_dept,
+                'num_gray': fmt_s_num_gray, 'rate_gray': fmt_s_rate_gray,
+                'rate_dept_gray': fmt_s_rate_dept_gray, 'l2_gray': fmt_s_l2_gray,
+                'bold': fmt_s_bold, 'bold_gray': fmt_s_bold_gray,
+                'note': fmt_s_note, 'tail': fmt_s_tail}
+
+    def _write_summary_sheet(self, wb, fmts, depts, data_rows, rows_by_dept,
+                             row_key, row_actual, grp_only,
+                             sheet_name, period_label, m_idx, cumulative=False):
+        """写一张汇总 sheet（当月版或累计版）。
+        列布局：A 一级 | B 二级 | C 三级 | D 汇总预算 | E 汇总实际 | F 汇总完成率 | G 原因
+        | 每部门 3 列（预算|实际|实际/预算）。行结构=data_rows 并集；
+        尾部固定：空行 / 总计 / 销售收入 / 费用占收入比 / 注 / 前提条件说明 / 1.0-3.0 / 制表人 / 日期"""
+        ws = wb.add_worksheet(sheet_name)
+
+        # 标题 A1:H2 合并；I1 期间；I3 单位
+        ws.merge_range(0, 0, 1, 7, "费用预算执行对比表（国内）", fmts['title'])
+        ws.write(0, 8, period_label, fmts['i1'])
+        ws.write(2, 8, "单位：万元", fmts['i3'])
+        ws.set_row(0, 24.75)
+        ws.set_row(1, 10.05)
+
+        # 表头 row5/6（0-based 4/5）：科目三列纵合并、汇总 D:G、每部门 3 列
+        ws.merge_range(4, 0, 5, 0, "一级科目", fmts['h12'])
+        ws.merge_range(4, 1, 5, 1, "二级科目", fmts['h12'])
+        ws.merge_range(4, 2, 5, 2, "三级科目", fmts['h12'])
+        ws.merge_range(4, 3, 4, 6, "汇总", fmts['h12'])
+        for i, h in enumerate(("预算金额", "实际金额", "（实际/预算）完成率", "异常变动原因分析")):
+            ws.write(5, 3 + i, h, fmts['h12'] if i == 0 else fmts['h11'])
+        for i, d in enumerate(depts):
+            c0 = 7 + i * 3
+            ws.merge_range(4, c0, 4, c0 + 2, d, fmts['dept'])
+            ws.write(5, c0, "预算金额", fmts['h12'])
+            ws.write(5, c0 + 1, "实际金额", fmts['h11'])
+            ws.write(5, c0 + 2, "实际/预算", fmts['h11'])
+        ws.set_row(4, 14)                        # 表头行高（同数据行）
+        ws.set_row(5, 14)
+
+        def budget_of(vals):
+            """该行预算值：当月版=当月列原值（None 留空）；累计版=首列→当月列逐列求和
+            （None 当 0，照"逐月计算"口径，不用文件"本年累计"列）"""
+            if cumulative:
+                s = 0.0
+                for v in vals[:m_idx + 1]:
+                    if v is not None:
+                        s += v
+                return s
+            return vals[m_idx] if m_idx < len(vals) else None
+
+        # 每部门行 → 预算 vals（按行键查找：编号对上的行与并集用同一把键，
+        # 文件间三级名写法不同也能对上；部门无此行 → None）
+        dept_row_vals = []
+        for d in depts:
+            m = {}
+            for (l1, l2, l3, code, vals) in rows_by_dept[d]:
+                key, _ = row_key(l1, l2, l3, code)
+                m[key] = vals
+            dept_row_vals.append(m)
+
+        def dept_budget(j, l1, l2, l3, triple=None):
+            """该部门该行的预算值：优先精确查该部门自己文件里的这一行（编号对上的
+            行已按索引三元组归一键，必然能查到）；名称行查不到时，组唯一行兜底为
+            该部门同组所有行预算之和（跨形状并入的行预算不丢）；无此行 → None"""
+            rv = dept_row_vals[j].get((l1, l2, l3))
+            if rv is not None:
+                return budget_of(rv)
+            if triple is None and (l1, l2) in grp_only:
+                total, anyv = 0.0, False
+                for (k1, k2, k3), vals in dept_row_vals[j].items():
+                    if k1 == l1 and k2 == l2:
+                        b = budget_of(vals)
+                        if b is not None:
+                            total += b
+                            anyv = True
+                return total if anyv else None
+            return None
+
+        def wsum(r, c, v, fmt):
+            """金额格：None 铺底带边框不写值（数据范围格都加边框约定）；
+            0 写 0（会计格式显示"-"）；非 0 round 10 写值"""
+            if v is None:
+                ws.write_blank(r, c, None, fmt)
+                return
+            if v:
+                ws.write(r, c, round(v, 10), fmt)
+            else:
+                ws.write(r, c, 0, fmt)
+
+        def wrate(r, c, a, b, fmt):
+            """完成率：分母空/0 → 铺底不写值；否则 round(a/b, 4)（同模板 IFERROR）"""
+            if not b:
+                ws.write_blank(r, c, None, fmt)
+                return
+            if a:
+                ws.write(r, c, round(a / b, 4), fmt)
+            else:
+                ws.write(r, c, 0, fmt)
+
+        # ── 数据区：行结构=并集；A 列同 l1 连续块合并、B 列小计块合并、
+        # 合计行 B:C 横向合并；D 汇总预算/汇总实际/完成率 + 每部门 3 列 ──
+        r = 6
+        n = len(data_rows)
+        a_blocks, b_blocks = [], []          # [首行, 末行, l1] / [首行, 末行, l1, l2]
+        d_total, e_total = 0.0, 0.0
+        dept_total = [[0.0, 0.0] for _ in depts]   # 每部门 [预算合计, 实际合计]
+        for i, (l1, l2, l3, vals, triple) in enumerate(data_rows):
+            # A 列块：连续同 l1
+            if a_blocks and a_blocks[-1][2] == l1 and a_blocks[-1][1] == r - 1:
+                a_blocks[-1][1] = r
+            else:
+                a_blocks.append([r, r, l1])
+            is_block_first = a_blocks[-1][0] == r    # 块首行（合计/本身/平铺）
+            # B 列小计块：l3=='小计' 起连续同 (l1,l2) 的明细行扩展（长度>1 才合并）
+            if l3 == '小计':
+                b_blocks.append([r, r, l1, l2])
+            elif b_blocks and l3 and b_blocks[-1][2] == l1 and b_blocks[-1][3] == l2:
+                b_blocks[-1][1] = r
+            # 科目名：当月版补名照模板（本身行 C 填二级名、平铺行 B/C 填一级名）；
+            # 累计版照文件原样不补名（模板累计版 低值易耗品/税金/人效费 B/C 空、
+            # 本身行 C 空、明细行 C 照文件）
+            if cumulative:
+                b_val, c_val = l2, l3
+            else:
+                c_val = l3 if l3 else (l2 or l1)
+                b_val = l2 if l2 else l1
+            is_heji = (not l3 and l2.endswith('合计'))
+            # 灰色背景：汇总列 D:G 全灰、每部门实际金额列全灰（用户 2026-08-14 要求）；
+            # 含多三级科目的一级合计行整行灰（A 列属纵向合并块保持白底，B:C 起全灰）
+            f_num = fmts['num_gray'] if is_heji else fmts['num']
+            f_rate_dept = fmts['rate_dept_gray'] if is_heji else fmts['rate_dept']
+            # A 列：块首行写值（多行块循环后合并覆盖）
+            if a_blocks[-1][0] == r:
+                ws.write(r, 0, l1, fmts['l1'])
+            # B/C 列：合计行 B:C 横向合并（灰底）；其余行 B 列块首写值、C 列写科目名
+            if is_heji:
+                ws.merge_range(r, 1, r, 2, b_val, fmts['l2_gray'])
+            else:
+                ws.write(r, 1, b_val, fmts['l2'])
+                ws.write(r, 2, c_val, fmts['l3'])
+            # 汇总列：预算=各部门该行预算之和（None 当 0，全空也 0 显示"-"）；
+            # 实际=各部门行实际之和；完成率=实际/预算
+            d_sum, e_sum = 0.0, 0.0
+            for j, d in enumerate(depts):
+                b = dept_budget(j, l1, l2, l3, triple)
+                if b is not None:
+                    d_sum += b
+                a = row_actual(d, l1, l2, l3, triple)
+                e_sum += a
+                c0 = 7 + j * 3
+                wsum(r, c0, b, f_num)          # 预算列：仅合计行灰
+                wsum(r, c0 + 1, a, fmts['num_gray'])   # 实际金额列：全灰
+                wrate(r, c0 + 2, a, b, f_rate_dept)    # 完成率列：仅合计行灰
+                if is_block_first:             # 总计只累加块首行（模板口径）：
+                    dept_total[j][0] += b or 0.0
+                    dept_total[j][1] += a
+            wsum(r, 3, d_sum, fmts['num_gray'])
+            wsum(r, 4, e_sum, fmts['num_gray'])
+            wrate(r, 5, e_sum, d_sum, fmts['rate_gray'])
+            ws.write_blank(r, 6, None, fmts['num_gray'])   # G 原因列：灰底空格
+            if is_block_first:
+                # 小计行/明细行的值已含在块首行（合计行/本身行）里，
+                # 逐行累加会把块内各层重复算进总计（模板 2 月版 R97 公式验证）
+                d_total += d_sum
+                e_total += e_sum
+            ws.set_row(r, 14)                  # 格子高度（用户 2026-08-14 要求：13→14）
+            r += 1
+        # 纵向合并（动态算的行区间）：A 列一级块、B 列小计块
+        for blk in a_blocks:
+            if blk[1] > blk[0]:
+                ws.merge_range(blk[0], 0, blk[1], 0, blk[2], fmts['l1'])
+        for blk in b_blocks:
+            if blk[1] > blk[0]:
+                ws.merge_range(blk[0], 1, blk[1], 1, blk[3], fmts['l2'])
+
+        # ── 尾部固定行（模板位置：总计/销售收入/费用占收入比/注/空/前提条件/
+        # 1.0-3.0/空/制表人/日期；数据区后直接总计，不留空行——用户 2026-08-14 要求）
+        # 总计/销售收入/费用占收入比三行：整行灰底（用户 2026-08-14 要求），
+        # 无值格也铺灰底
+        ws.merge_range(r, 0, r, 2, "总计", fmts['bold_gray'])
+        wsum(r, 3, d_total, fmts['num_gray'])
+        wsum(r, 4, e_total, fmts['num_gray'])
+        wrate(r, 5, e_total, d_total, fmts['rate_gray'])
+        ws.write_blank(r, 6, None, fmts['num_gray'])
+        for j in range(len(depts)):
+            c0 = 7 + j * 3
+            wsum(r, c0, dept_total[j][0], fmts['num_gray'])
+            wsum(r, c0 + 1, dept_total[j][1], fmts['num_gray'])
+            wrate(r, c0 + 2, dept_total[j][1], dept_total[j][0], fmts['rate_dept_gray'])
+        r += 1
+        ws.merge_range(r, 0, r, 2, "销售收入", fmts['bold_gray'])     # 模板该行数值留空
+        for c in range(3, 7 + 3 * len(depts)):                       # D 列起铺到最后一个部门列
+            ws.write_blank(r, c, None, fmts['num_gray'])
+        r += 1
+        ws.merge_range(r, 0, r, 2, "费用占收入比", fmts['bold_gray'])  # 模板该行数值留空
+        for c in range(3, 7 + 3 * len(depts)):
+            ws.write_blank(r, c, None, fmts['num_gray'])
+        r += 1
+        ws.write(r, 0, "注：特别情况请在备注中进行说明", fmts['note'])
+        r += 2
+        ws.write(r, 0, "前提条件说明：", fmts['note'])
+        for k in (1.0, 2.0, 3.0):
+            r += 1
+            ws.write(r, 0, k, fmts['tail'])
+
+        # 列宽（照模板：科目列宽、汇总列宽、每部门 预算/实际/完成率）
+        # 尾部各行行高同数据行（数据区循环已设，这里统一补尾部）
+        for rr in range(6, r + 1):
+            ws.set_row(rr, 14)
+        ws.set_column(0, 0, 11.3)
+        ws.set_column(1, 1, 13.9)
+        ws.set_column(2, 2, 16.0)
+        ws.set_column(3, 3, 13.9)
+        ws.set_column(4, 4, 16.0)
+        ws.set_column(5, 5, 11.3)
+        ws.set_column(6, 6, 31.3)
+        for j in range(len(depts)):
+            c0 = 7 + j * 3
+            ws.set_column(c0, c0, 10.7)
+            ws.set_column(c0 + 1, c0 + 1, 9.1)
+            ws.set_column(c0 + 2, c0 + 2, 7.2)
 
 
 class MainWindow(QMainWindow):
@@ -2092,7 +3132,14 @@ class MainWindow(QMainWindow):
         self.df_active = None      # 按勾选组织过滤后的数据
         self.months = []
         self.current_file = None
-        self.missing_budget = []   # 预览时找不到预算文件的部门名（问题窗口提示）
+        self.budget_issues = {}    # 预览时预算文件体检结果：部门 → (问题代码, 部门编号)
+        # 预算文件里有、科目索引里没有的科目：部门 → (部门编号, [科目名…])
+        # （2026-10-13 用户要求：只提醒维护索引，不阻断生成、不自动建科目）
+        self.budget_unknown = {}
+        # 索引体检（重名/撞编号/编号重复/死行）不再进问题窗口提醒，
+        # 有的话写进 config/运行日志.txt（2026-10-14 用户要求）；
+        # 这里记住上次写过的，避免每次预览重复追加同一批
+        self._logged_conflicts = []
 
         self._build_ui()
         self._load_last_file()
@@ -2105,7 +3152,11 @@ class MainWindow(QMainWindow):
         self._write_startup_log()
 
     def _write_startup_log(self):
-        """启动自检：把索引加载状态写入 config/启动日志.txt 便于排查"""
+        """启动自检：把索引加载状态写入 config/运行日志.txt 便于排查
+
+        文件每次启动重写（不留旧内容，永远反映最近一次启动）；索引体检
+        结果（重名/名称撞编号/编号重复/死行）有的话也一并记进去——2026-10-14
+        用户要求：索引体检不再进界面提醒，有的话只写日志备查。"""
         try:
             lines = []
             lines.append(f"BASE_DIR: {BASE_DIR}")
@@ -2120,11 +3171,38 @@ class MainWindow(QMainWindow):
                 lines.append(f"部门索引列名: {list(self.index.dept_df.columns)}")
             lines.append(f"科目树节点: {self.tree_subject.topLevelItemCount()}")
             lines.append(f"部门树节点: {self.tree_dept.topLevelItemCount()}")
-            log_path = os.path.join(CONFIG_DIR, "启动日志.txt")
-            with open(log_path, 'w', encoding='utf-8') as f:
-                f.write('\n'.join(lines))
+            conf = self.index.check_conflicts()
+            lines.append("")
+            if conf:
+                lines.append(f"索引体检：{len(conf)} 处冲突（重名/名称撞编号/编号重复/死行）")
+                lines += [f"  {c}" for c in conf]
+            else:
+                lines.append("索引体检：没发现问题")
+            self._logged_conflicts = conf
+            head = f"===== 运行日志 启动 {datetime.now():%Y-%m-%d %H:%M:%S} ====="
+            with open(LOG_FILE, 'w', encoding='utf-8') as f:
+                f.write(head + '\n' + '\n'.join(lines) + '\n')
         except Exception as e:
             print(f"[自检] 写日志失败: {e}")
+
+    def _log_conflicts(self, where):
+        """索引体检：有冲突、且和上次记录的不一样时，追加一段到运行日志
+
+        （2026-10-14 用户要求：索引体检不进界面提醒，只写日志；预览时调用。
+        索引一般在启动时读入、会话中途可能被增改，所以预览时再核一遍）"""
+        try:
+            conf = self.index.check_conflicts()
+        except Exception:
+            return
+        if conf and conf != getattr(self, '_logged_conflicts', None):
+            try:
+                head = (f"\n===== 运行日志 {datetime.now():%Y-%m-%d %H:%M:%S}"
+                        f" 索引体检（{where}）：{len(conf)} 处 =====")
+                with open(LOG_FILE, 'a', encoding='utf-8') as f:
+                    f.write(head + '\n' + '\n'.join(f"  {c}" for c in conf) + '\n')
+            except Exception as e:
+                print(f"[日志] 写入失败: {e}")
+        self._logged_conflicts = conf
 
     # ── 索引树刷新 ──
     def refresh_trees(self):
@@ -2368,8 +3446,14 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(self, "编号重复",
                         f"编号 {vals['code']} 已被科目使用：\n{occ}\n请更换编号后再保存")
                     return
-                df.loc[mask, '科目编号'] = vals['code']
-                # 名称留空则保持原名，避免破坏科目结构
+                occ = self._name_taken(vals['name'] or old_name, exclude_mask=mask)
+                if occ:
+                    QMessageBox.warning(self, "名称重复",
+                        f"名称 {vals['name'] or old_name} 已被科目使用：\n{occ}\n\n"
+                        f"索引里同一个名称只能有一处，请换名称后再保存。")
+                    return
+                # 编号留空 → 默认=名称（编号和名称完全等价）；名称留空则保持原名
+                df.loc[mask, '科目编号'] = vals['code'] or (vals['name'] or old_name)
                 df.loc[mask, '三级科目'] = vals['name'] or old_name
                 df.loc[mask, '费用名称'] = vals['fees']
                 df.loc[mask, '科目说明'] = vals['note']
@@ -2389,6 +3473,14 @@ class MainWindow(QMainWindow):
                         QMessageBox.warning(self, "编号重复",
                             f"编号 {code} 已被科目使用：\n{occ}\n请更换编号后再保存")
                         return
+                    # 改名查重：跳过本一级名下的全部行（它们都要跟着改名）
+                    occ = self._name_taken(
+                        name, exclude_mask=sc(df['一级科目']) == old_name)
+                    if occ:
+                        QMessageBox.warning(self, "名称重复",
+                            f"名称 {name} 已被科目使用：\n{occ}\n\n"
+                            f"索引里同一个名称只能有一处，请换名称后再保存。")
+                        return
                     df.loc[sc(df['一级科目']) == old_name, '一级科目'] = name
                     if code:
                         df.loc[selfrow, '科目编号'] = code
@@ -2399,6 +3491,14 @@ class MainWindow(QMainWindow):
                     if occ:
                         QMessageBox.warning(self, "编号重复",
                             f"编号 {code} 已被科目使用：\n{occ}\n请更换编号后再保存")
+                        return
+                    # 改名查重：跳过本二级名下的全部行（它们都要跟着改名）
+                    occ = self._name_taken(
+                        name, exclude_mask=sc(df['二级科目']) == old_name)
+                    if occ:
+                        QMessageBox.warning(self, "名称重复",
+                            f"名称 {name} 已被科目使用：\n{occ}\n\n"
+                            f"索引里同一个名称只能有一处，请换名称后再保存。")
                         return
                     df.loc[sc(df['二级科目']) == old_name, '二级科目'] = name
                     df.loc[selfrow, '三级科目'] = name
@@ -2432,7 +3532,7 @@ class MainWindow(QMainWindow):
         title = '编辑部门' if level == 'big' else ('编辑小组' if level == 'team' else '')
         if not title:
             return
-        code, name = self._input_code_name(title, old_code, old_name)
+        code, name = self._input_code_name(title, old_code, old_name, name_optional=True)
         if name is None:
             return
         name = name.strip()
@@ -2476,17 +3576,27 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "保存失败", str(e))
 
     # ── 公共输入框：编号 + 名称 ──
-    def _input_code_name(self, title, default_code='', default_name=''):
-        """弹窗输入两个值：编号、名称。返回 (编号, 名称) 或 (None, None)"""
+    def _input_code_name(self, title, default_code='', default_name='',
+                         code_editable=True, name_optional=False, code_hint='可空'):
+        """弹窗输入两个值：编号、名称。返回 (编号, 名称) 或 (None, None)
+        code_editable=False：编号框灰掉不可填（新增一级科目时编号由二级/三级填，
+        一级科目行本身不填编号）
+
+        标签括号里的说明是给用户看的（2026-09-11 用户要求"可以为空的加上括号提醒"）：
+        编号在**所有调用点**都可空，但留空的后果各点不同（有的是拿名称顶上，有的
+        保持原值），所以由调用方用 code_hint 写清楚，默认只写"可空"；名称是否可空
+        由 name_optional 说明（部门/小组可空，留空拿编号顶上），免得用户以为必填"""
         from PySide6.QtWidgets import QDialog, QFormLayout, QLineEdit, QDialogButtonBox
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
         dlg.setMinimumWidth(320)
         layout = QFormLayout(dlg)
         code_edit = QLineEdit(default_code)
+        if not code_editable:
+            code_edit.setEnabled(False)   # 灰掉编号框：新增一级科目无需填编号
         name_edit = QLineEdit(default_name)
-        layout.addRow("编号:", code_edit)
-        layout.addRow("名称:", name_edit)
+        layout.addRow(f"编号（{code_hint}）:" if code_editable else "编号:", code_edit)
+        layout.addRow("名称（可空）:" if name_optional else "名称:", name_edit)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(dlg.accept)
         btns.rejected.connect(dlg.reject)
@@ -2494,6 +3604,41 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.Accepted:
             return code_edit.text().strip(), name_edit.text().strip()
         return None, None
+
+    def _input_add_l1(self):
+        """新增一级科目弹窗：一级名称(必填) + 二级名称(预填一级名,可改) + 编号(可空)
+        一级只作分类，创建一级时必须同时建默认二级科目；编号不自动生成，
+        留空由调用方填成二级名称（编号和名称完全等价）。
+        返回 (一级名, 二级名, 编号) 或 (None, None, None)（取消）"""
+        from PySide6.QtWidgets import QDialog, QFormLayout, QLineEdit, QDialogButtonBox
+        dlg = QDialog(self)
+        dlg.setWindowTitle("新增一级科目")
+        dlg.setMinimumWidth(360)
+        layout = QFormLayout(dlg)
+        l1_edit = QLineEdit()
+        l2_edit = QLineEdit()
+        code_edit = QLineEdit()
+
+        def sync_l2(text):
+            if not l2_edit.isModified():
+                l2_edit.setText(text)
+
+        l1_edit.textChanged.connect(sync_l2)   # 二级名默认跟一级名，用户改过就不动
+        layout.addRow("一级名称:", l1_edit)                       # 必填（下面会拦）
+        layout.addRow("二级名称（可空，留空同上级）:", l2_edit)
+        layout.addRow("编号（可空，留空同二级名）:", code_edit)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addRow(btns)
+        if dlg.exec() == QDialog.Accepted:
+            l1 = l1_edit.text().strip()
+            l2 = l2_edit.text().strip() or l1
+            if not l1:
+                QMessageBox.warning(self, "提示", "一级名称不能为空")
+                return self._input_add_l1()
+            return l1, l2, code_edit.text().strip()
+        return None, None, None
 
     def _input_subject_full(self, title, defaults):
         """三级科目完整编辑弹窗：编号、名称、费用名称、科目说明、管控部门、备注
@@ -2504,12 +3649,23 @@ class MainWindow(QMainWindow):
         dlg.setMinimumWidth(440)
         layout = QFormLayout(dlg)
         edits = {}
-        for key, label in [('code', '编号:'), ('name', '名称:'),
-                           ('fees', '费用名称:'), ('note', '科目说明:'),
-                           ('ctrl', '管控部门:'), ('remark', '备注:')]:
+        # 标签里的"（可空）"是给用户看的（2026-09-11 用户要求）：这 6 个框都能留空，
+        # 其中前两个还有兜底——编号留空=名称，名称留空=保持原名（见调用处赋值逻辑）
+        for key, label in [('code', '编号（可空，留空同名称）:'),
+                           ('name', '名称（可空，留空不改）:'),
+                           ('fees', '费用名称（可空）:'),
+                           ('note', '科目说明（可空）:'),
+                           ('ctrl', '管控部门（可空）:'),
+                           ('remark', '备注（可空）:')]:
             e = QLineEdit(defaults.get(key, ''))
             edits[key] = e
             layout.addRow(label, e)
+            # 费用名称输入提示：多个名称用空格隔开（2026-08-20 用户要求）
+            if key == 'fees':
+                tip = QLabel('多个名称用空格隔开，如：快递费 物流费')
+                tip.setStyleSheet('color: #888888; font-size: 11px;')
+                tip.setWordWrap(True)
+                layout.addRow('', tip)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(dlg.accept)
         btns.rejected.connect(dlg.reject)
@@ -2519,6 +3675,33 @@ class MainWindow(QMainWindow):
         return None
 
     # ── 科目树：新增 ──
+    def _name_taken(self, name, exclude_mask=None):
+        """名称是否已被索引里别的行占用（2026-10-13 用户拍板：重名不许新建）
+
+        索引里的三级科目名是全局匹配键（_build_maps 按名称建映射，同名后者
+        覆盖），所以两行同名必然有一行永远匹配不到——索引里看得见，报表里
+        不出现，也不报错。用户实测时就攒出过这种行（预付款 两行）。
+        名称列（一级/二级/三级）和科目编号列都算同一串字的占用：编号可以
+        留空（业务上没编号的科目照常识别），但一串字只能给一处用。
+        返回占用行的路径文本或 None；exclude_mask 跳过正在编辑的那些行。
+        """
+        name = str(name or '').strip()
+        if not name:
+            return None
+        df = self.index.subj_df
+        if df is None or df.empty:
+            return None
+        m = (sc(df['一级科目']) == name) | (sc(df['二级科目']) == name) \
+            | (sc(df['三级科目']) == name) | (sc(df['科目编号']) == name)
+        if exclude_mask is not None:
+            m &= ~exclude_mask
+        if not m.any():
+            return None
+        r0 = df.loc[m].iloc[0]
+        parts = [str(r0.get(c, '')).strip() for c in ('一级科目', '二级科目', '三级科目')]
+        parts = [p for p in parts if p]
+        return ' / '.join(parts)
+
     def _code_taken(self, code, exclude_mask=None):
         """编号是否已被索引中其他行占用。
 
@@ -2546,20 +3729,24 @@ class MainWindow(QMainWindow):
         if df is None:
             return
         if mode == 'l1':
-            code, name = self._input_code_name("新增一级科目")
-            if name is None or not name:
+            # 新增一级：必须同时建默认二级科目（预填一级名，用户可直接改）。
+            # 一级只作分类；编号不自动生成，留空默认=二级名称（编号和名称等价）
+            l1, l2, code = self._input_add_l1()
+            if not l1:
                 return
-            occ = self._code_taken(code)
+            occ = self._name_taken(l1) or self._name_taken(l2)
             if occ:
-                QMessageBox.warning(self, "编号重复",
-                    f"编号 {code} 已被科目使用：\n{occ}\n请更换编号后再新增")
+                QMessageBox.warning(self, "名称重复",
+                    f"名称 {l1}（或默认二级 {l2}）已被科目使用：\n{occ}\n\n"
+                    f"索引里同一个名称只能有一处：重复的话程序只认其中一行，"
+                    f"另一行在报表里永远不会出现。请换名称后再新增。")
                 return
-            # 一级=二级=三级同名（模板规则），编号放"科目编号"列
-            df.loc[len(df)] = {'一级科目': name, '二级科目': name, '三级科目': name,
+            code = code or l2
+            df.loc[len(df)] = {'一级科目': l1, '二级科目': l2, '三级科目': l2,
                                '科目编号': code,
                                '中英文对照': '', '英文名': '', '科目说明': '',
                                '管控部门': '', '备注': ''}
-            self._commit_changes(f"已新增一级科目: {code} {name}")
+            self._commit_changes(f"已新增一级科目: {l1}（默认二级: {l2}）")
             return
 
         item = self.tree_subject.currentItem()
@@ -2582,6 +3769,14 @@ class MainWindow(QMainWindow):
         code, name = self._input_code_name("新增子级", default_code, default_name)
         if name is None or not name:
             return
+        occ = self._name_taken(name)
+        if occ:
+            QMessageBox.warning(self, "名称重复",
+                f"名称 {name} 已被科目使用：\n{occ}\n\n"
+                f"索引里同一个名称只能有一处：重复的话程序只认其中一行，"
+                f"另一行在报表里永远不会出现。请换名称后再新增。")
+            return
+        code = code or name   # 编号留空 → 默认=名称（编号和名称完全等价）
         occ = self._code_taken(code)
         if occ:
             QMessageBox.warning(self, "编号重复",
@@ -2832,8 +4027,14 @@ class MainWindow(QMainWindow):
         if df is None:
             return
         if mode == 'big':
-            code, name = self._input_code_name("新增部门")
-            if name is None or not name:
+            code, name = self._input_code_name("新增部门", name_optional=True)
+            if name is None:
+                return
+            # 名称留空 → 自动用编号当部门名（与编辑部门/新增小组的惯例对齐，2026-08-25 实施）
+            if not name and code:
+                name = code
+            if not name:
+                QMessageBox.warning(self, "提示", "编号和部门名称不能都为空")
                 return
             # 部门行：部门=名称、编号=编号、小组=名称（编号和小组互为别名）
             df.loc[len(df)] = {'部门': name, '编号': code if code else name, '小组': name}
@@ -2851,13 +4052,15 @@ class MainWindow(QMainWindow):
 
         if level == 'big':
             # 选中的是部门 → 新增小组（编号+名称）
-            # 小组名可以不填：留空时自动存为和编号一样
-            code, team = self._input_code_name("新增小组")
+            # 小组名/编号可以有一个不填：留空时默认=另一个（编号和名称完全等价）
+            code, team = self._input_code_name("新增小组", name_optional=True)
             if team is None:
                 return
             team = team.strip()
             if not team:
                 team = code
+            if not code:
+                code = team
             if not team:
                 QMessageBox.warning(self, "提示", "编号和小组名不能都为空")
                 return
@@ -3061,15 +4264,22 @@ class MainWindow(QMainWindow):
         self.tree_month.setColumnWidth(1, 90)
         self.tree_month.setAlternatingRowColors(True)
         self.tree_month.setIndentation(14)
-        left_layout.addWidget(self.tree_month)
 
         # 问题小窗口（无标题）：预览阶段只检查不分类——匹配不到科目的费用列
         # 在这里；未匹配的行照常计入上方预览统计；双击条目弹窗选择归属科目。
         # 常驻显示：没有问题时显示"全部已匹配"占位提示，不隐藏。
+        # 问题框与预览树之间放纵向分隔条：条目多时可拖高看全，不设固定上限高
         self.list_issues = QListWidget()
-        self.list_issues.setMaximumHeight(80)
+        self.list_issues.setMinimumHeight(40)
         self.list_issues.itemDoubleClicked.connect(self._on_issue_dblclick)
-        left_layout.addWidget(self.list_issues)
+        issues_split = QSplitter(Qt.Vertical)
+        issues_split.setChildrenCollapsible(False)
+        issues_split.addWidget(self.tree_month)
+        issues_split.addWidget(self.list_issues)
+        issues_split.setStretchFactor(0, 1)
+        issues_split.setStretchFactor(1, 0)
+        issues_split.setSizes([500, 90])
+        left_layout.addWidget(issues_split)
 
         self.lbl_stats = QLabel("等待上传数据...")
         self.lbl_stats.setStyleSheet("color:#4a5568;")
@@ -3368,24 +4578,27 @@ class MainWindow(QMainWindow):
 
         dlg = QDialog(self)
         dlg.setWindowTitle("未匹配费用 - 选择归属科目")
-        dlg.setMinimumSize(680, 500)
+        dlg.setMinimumSize(960, 760)          # 加大：下方多了源数据位置明细表
         layout = QVBoxLayout(dlg)
 
         tip = QLabel(
             "以下费用匹配不到科目（未匹配的行已照常计入上方预览统计）。\n"
             "选中左侧费用名，按 一级 → 二级 → 三级 选择归属科目：\n"
             "二级只显示当前一级下的，三级只显示当前二级下的；\n"
-            "每个下拉框末尾都有【新建科目】，输入名称后自动归属并写回索引。")
+            "每个下拉框末尾都有【新建科目】——只建科目、不自动归属，\n"
+            "建完可以接着往下新建/选择；三级选好后点【归属】才写回索引。\n"
+            "下方表格列出该费用在源数据里的位置，可对着行号去源表核对/修改。")
         tip.setWordWrap(True)
         layout.addWidget(tip)
 
         h = QHBoxLayout()
         lst = QListWidget()
-        for name, info in um.items():
+        for key, info in um.items():
             depts = '、'.join(sorted(info['depts'])) if info['depts'] else ''
             it = QListWidgetItem(
-                f"{name}    {info['count']}笔 / {info['amount']:.2f}元    （{depts}）")
-            it.setData(Qt.UserRole, name)
+                f"{unmatched_label(info)}    {info['count']}笔 /"
+                f" {info['amount']:.2f}元    （{depts}）")
+            it.setData(Qt.UserRole, key)      # 键 = ('编号',编号) 或 ('科目',预算科目,费用名)
             lst.addItem(it)
         h.addWidget(lst, 1)
 
@@ -3410,7 +4623,28 @@ class MainWindow(QMainWindow):
         right.addWidget(combo_l3)
         right.addStretch(1)
         h.addLayout(right, 1)
-        layout.addLayout(h)
+        layout.addLayout(h, 1)
+
+        # ── 源数据位置明细表：选中左侧费用名 → 逐行列出它在源表里的位置 ──
+        # 行号 = 源表 Excel 行号（表头第 1 行），与问题窗口"关键列异常 源表第N行"同一口径
+        layout.addWidget(QLabel(
+            "该费用在源数据中的位置（行号 = 源表 Excel 行号，可在源表里按行号直接定位）："))
+        # 费用名称与预算科目都逐行列出：同一堆（尤其同编号）里这两项可能各不一样，
+        # 全写出来才能一眼看出这条为什么没匹配上、归属会连带影响哪几行
+        tbl = QTableWidget(0, 7)
+        tbl.setHorizontalHeaderLabels(
+            ['源表行号', '月份', '费用承担组织', '金额(元)',
+             '费用名称', '预算科目', '预算编码'])
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        tbl.setAlternatingRowColors(True)
+        tbl.verticalHeader().setVisible(False)
+        hdr = tbl.horizontalHeader()
+        for _c in (0, 1, 3, 6):
+            hdr.setSectionResizeMode(_c, QHeaderView.ResizeToContents)
+        for _c in (2, 4, 5):
+            hdr.setSectionResizeMode(_c, QHeaderView.Stretch)
+        layout.addWidget(tbl, 1)
 
         # 两个按键放到右侧
         btns = QHBoxLayout()
@@ -3448,27 +4682,79 @@ class MainWindow(QMainWindow):
                 return None
             return lst.item(row).data(Qt.UserRole)
 
+        def refresh_rows():
+            """选中费用名 → 刷新下方源数据位置表（按源表行号升序，方便逐行去改）"""
+            tbl.setRowCount(0)
+            fee = cur_fee()
+            if fee is None:
+                return
+            rows = um.get(fee, {}).get('rows', [])
+            tbl.setRowCount(len(rows))
+            for i, (no, m, org, amt, exp, bsubj, bcode) in enumerate(sorted(rows)):
+                for c, v in enumerate(
+                        [str(no), m, org, f'{amt:,.2f}', exp, bsubj, bcode]):
+                    it = QTableWidgetItem(v)
+                    if c in (0, 3):
+                        it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    tbl.setItem(i, c, it)
+
+        # ── 级联填充：一级 → 二级 → 三级 一路填到底 ──
+        def fill_l3():
+            """按 当前一级+二级 重填三级下拉并选中第一项"""
+            l1 = combo_l1.currentText().strip()
+            l2 = combo_l2.currentText().strip()
+            if not l1 or l1 == NEW_L1 or not l2 or l2 == NEW_L2:
+                rebuild(combo_l3, [])
+                return
+            rebuild(combo_l3, l3_list(l1, l2) + [NEW_L3])
+
+        def fill_children():
+            """一级变了 → 二级重来（选第一项），三级跟着二级走
+
+            2026-09-11 改：原先"选一级只填二级、三级留空"，但 rebuild 是阻断信号的，
+            二级若只有一个选项，用户再点它也触发不了 on_l2 → 三级永远空着 →
+            根本走不到【归属】（新建一级后该一级下就只有"本身行"这一个二级）。
+            现在每级都一路填到底，选好一级就有完整路径可用。"""
+            l1 = combo_l1.currentText().strip()
+            if not l1 or l1 == NEW_L1:
+                rebuild(combo_l2, [])
+                rebuild(combo_l3, [])
+                return
+            rebuild(combo_l2, l2_list(l1) + [NEW_L2])
+            fill_l3()
+
         def solve(fee, l1, l2, l3):
-            """写回索引（记住归属）+ 从待处理列表移除"""
-            self.index.remember_expense(fee, l1, l2, l3)
+            """写回索引（记住归属）+ 从待处理列表移除
+
+            fee = 归堆键；记进索引"费用名称"列的是**整堆**出现过的 费用名称 + 预算科目
+            （见 unmatched_remember_names）——同编号一堆可能挂着好几种费用名，全记上
+            才能一次归完；费用名为空时不会白归一次"""
+            names = unmatched_remember_names(um.get(fee) or {})
+            for nm in names:
+                self.index.remember_expense(nm, l1, l2, l3)
             um.pop(fee, None)
             for i in range(lst.count()):
                 if lst.item(i).data(Qt.UserRole) == fee:
                     lst.takeItem(i)
                     break
-            self.statusBar().showMessage(f"已记住: {fee} → {l3}")
+            self.statusBar().showMessage(
+                f"已记住: {' + '.join(names) if names else '（无可用名称）'} → {l3}")
             if lst.count() == 0:
                 QMessageBox.information(dlg, "完成", "所有未匹配费用都已归属！")
                 dlg.accept()
 
         def create_subject(level, fee):
-            """level: 1/2/3 → 新建 一级/二级/三级科目，并把当前费用归属进去
+            """level: 1/2/3 → 按模板规则新建 一级/二级/三级科目（**只建科目，不归属**）
 
             模板规则：一级本身行 = 一级=二级=三级=名称；二级本身行 = 二级=三级=名称。
             新建二级/三级时弹窗填写 编号+名称；新建一级只填名称。
-            新行直接带上"费用名称=该费用"，写回索引后立即刷新
-            主窗口科目树和弹窗下拉选项。
-            """
+
+            2026-09-11 用户拍板"全部改成手动归属"：原先建完就 solve()，一级/二级还没
+            往下选就被归属掉（是最后一条还会顺手把窗口关了），没法接着填下级科目。
+            现在建完只刷新下拉并选中新科目，归属一律由【归属】按钮触发。
+            新行的"费用名称"列也不再预写——建行时预写等于建完就已生效（save_indexes
+            后立刻能匹配上），会跟"还没归属"的界面对不上；写入统一交给 solve() 里的
+            remember_expense。"""
             if fee is None:
                 QMessageBox.information(dlg, "提示", "请先选中左侧的费用名称")
                 return
@@ -3478,15 +4764,31 @@ class MainWindow(QMainWindow):
                 name = name.strip() if ok else ''
                 if not name:
                     return
+                occ = self._name_taken(name)
+                if occ:
+                    QMessageBox.warning(dlg, "名称重复",
+                        f"名称 {name} 已被科目使用：\n{occ}\n\n"
+                        f"索引里同一个名称只能有一处：重复的话程序只认其中一行，"
+                        f"另一行在报表里永远不会出现。请换名称后再新建。")
+                    return
                 l1, l2 = '', ''
             elif level == 2:
                 l1 = combo_l1.currentText().strip()
                 if not l1 or l1 == NEW_L1:
                     QMessageBox.warning(dlg, "提示", "请先选择归属的一级科目")
                     return
-                code, name = self._input_code_name("新建二级科目", default_name='')
+                code, name = self._input_code_name(
+                    "新建二级科目", default_name='', code_hint='可空，留空同名称')
                 if name is None or not name:
                     return
+                occ = self._name_taken(name)
+                if occ:
+                    QMessageBox.warning(dlg, "名称重复",
+                        f"名称 {name} 已被科目使用：\n{occ}\n\n"
+                        f"索引里同一个名称只能有一处：重复的话程序只认其中一行，"
+                        f"另一行在报表里永远不会出现。请换名称后再新建。")
+                    return
+                code = code or name   # 编号留空 → 默认=名称（编号和名称完全等价）
                 occ = self._code_taken(code)
                 if occ:
                     QMessageBox.warning(dlg, "编号重复",
@@ -3499,9 +4801,18 @@ class MainWindow(QMainWindow):
                 if (not l1 or l1 == NEW_L1 or not l2 or l2 == NEW_L2):
                     QMessageBox.warning(dlg, "提示", "请先选择归属的一级/二级科目")
                     return
-                code, name = self._input_code_name("新建三级科目", default_name='')
+                code, name = self._input_code_name(
+                    "新建三级科目", default_name='', code_hint='可空，留空同名称')
                 if name is None or not name:
                     return
+                occ = self._name_taken(name)
+                if occ:
+                    QMessageBox.warning(dlg, "名称重复",
+                        f"名称 {name} 已被科目使用：\n{occ}\n\n"
+                        f"索引里同一个名称只能有一处：重复的话程序只认其中一行，"
+                        f"另一行在报表里永远不会出现。请换名称后再新建。")
+                    return
+                code = code or name   # 编号留空 → 默认=名称（编号和名称完全等价）
                 occ = self._code_taken(code)
                 if occ:
                     QMessageBox.warning(dlg, "编号重复",
@@ -3512,7 +4823,7 @@ class MainWindow(QMainWindow):
             new_l3 = name
             sdf.loc[len(sdf)] = {'一级科目': new_l1, '二级科目': new_l2,
                                  '三级科目': new_l3, '科目编号': code,
-                                 '费用名称': fee,
+                                 '费用名称': '',
                                  '中英文对照': '', '英文名': '', '科目说明': '',
                                  '管控部门': '', '备注': ''}
             self.index.save_indexes()   # 写盘后自动重建映射缓存
@@ -3524,53 +4835,40 @@ class MainWindow(QMainWindow):
                     f"主窗口科目树刷新出错：{e}")
                 return
             reveal_subject(new_l3, code)
-            solve(fee, new_l1, new_l2, new_l3)
-            # 刷新弹窗下拉选项并选中新建的科目（继续处理下一条）
+            # 刷新下拉并一路选中新建的科目（三个级别同样处理）。
+            # 新建一级时三级也要填出来（本级"本身行"），不然建完没法继续往下选/往下建
             rebuild(combo_l1, l1_list() + [NEW_L1], current=new_l1)
-            if level <= 2:
-                rebuild(combo_l2, l2_list(new_l1) + [NEW_L2],
-                        current=new_l2 if level == 2 else '')
-            if level == 1:
-                rebuild(combo_l3, [])
-            else:
-                rebuild(combo_l3, l3_list(new_l1, new_l2) + [NEW_L3],
-                        current=new_l3)
+            rebuild(combo_l2, l2_list(new_l1) + [NEW_L2], current=new_l2)
+            rebuild(combo_l3, l3_list(new_l1, new_l2) + [NEW_L3], current=new_l3)
+            self.statusBar().showMessage(
+                f'已新建{"一二三"[level - 1]}级科目：{name}'
+                f'（编号 {code or "未填"}）——选好三级科目后点【归属】才写回')
 
         # ── 级联：选一级 → 二级只显示该一级下的；选二级 → 三级只显示该二级下的 ──
         def on_l1(text):
-            text = text.strip()
-            if text == NEW_L1:
+            if text.strip() == NEW_L1:
                 create_subject(1, cur_fee())
                 return
-            if not text:
-                rebuild(combo_l2, [])
-                rebuild(combo_l3, [])
-                return
-            rebuild(combo_l2, l2_list(text) + [NEW_L2])
-            rebuild(combo_l3, [])
+            fill_children()
 
         def on_l2(text):
-            text = text.strip()
-            if text == NEW_L2:
+            if text.strip() == NEW_L2:
                 create_subject(2, cur_fee())
                 return
-            l1 = combo_l1.currentText().strip()
-            if not text or not l1 or l1 == NEW_L1:
-                rebuild(combo_l3, [])
-                return
-            rebuild(combo_l3, l3_list(l1, text) + [NEW_L3])
+            fill_l3()
 
         def on_l3(text):
-            text = text.strip()
-            if text == NEW_L3:
+            if text.strip() == NEW_L3:
                 create_subject(3, cur_fee())
 
         combo_l1.currentTextChanged.connect(on_l1)
         combo_l2.currentTextChanged.connect(on_l2)
         combo_l3.currentTextChanged.connect(on_l3)
 
-        # 一级预填全部一级科目（二级/三级初始为空，等选了一级再出现）
+        # 一级预填全部一级科目，并把该一级下的二级/三级也一路填好——
+        # 首个选项是 rebuild 时自动选中的，用户不点就不触发级联，会点不了【归属】
         rebuild(combo_l1, l1_list() + [NEW_L1])
+        fill_children()
 
         def assign():
             fee = cur_fee()
@@ -3585,10 +4883,23 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(dlg, "提示",
                     "请依次选择 一级科目 → 二级科目 → 三级科目")
                 return
+            # 下拉可编辑，可能手输进索引里没有的路径；真归下去 remember_expense
+            # 会新建一条**科目编号留空**的三级科目，先问一声（2026-09-11 加）
+            if l2 not in l2_list(l1) or l3 not in l3_list(l1, l2):
+                if QMessageBox.question(
+                        dlg, "确认",
+                        f"索引里没有这条路径：\n{l1} / {l2} / {l3}\n\n"
+                        f"继续归属会新建三级科目「{l3}」（编号留空）。要继续吗？",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No) != QMessageBox.Yes:
+                    return
             solve(fee, l1, l2, l3)
 
         btn_ok.clicked.connect(assign)
         btn_done.clicked.connect(dlg.accept)
+        # 选中费用名 → 刷新源数据位置表；默认选中第一条，打开就有内容
+        lst.currentItemChanged.connect(lambda *_: refresh_rows())
+        lst.setCurrentRow(0)
         dlg.exec()
 
         # 归属后重新检查（预览阶段只检查不分类）并刷新问题窗口
@@ -3601,42 +4912,125 @@ class MainWindow(QMainWindow):
 
     def _on_issue_dblclick(self, item):
         """双击问题条目 → 弹出归属对话框（选择三级科目写回索引，随后重新检查）；
-        预算文件缺失条目只提示命名规则，不走科目归属流程"""
+        预算文件缺失/关键列异常条目只提示处理方式，不走科目归属流程"""
         if item.text().startswith('未找到预算文件'):
             QMessageBox.information(
                 self, "预算文件缺失", "请将预算文件放入预算文件夹，命名规则：编号-部门名称.xlsx")
             return
+        if item.text().startswith('预算文件找不到预算表'):
+            QMessageBox.information(
+                self, "预算文件结构异常",
+                "该预算文件里没有任何一张可见表带预算模板表头，"
+                "模板表头需含 一级科目/二级科目/三级科目。\n\n"
+                "可能是预算表被隐藏了，或文件不是预算模板格式。"
+                "请检查或替换文件后重新预览。\n\n"
+                "仅提示，不影响生成执行表，预算列将空白。")
+            return
+        if item.text().startswith('预算表内容为空'):
+            QMessageBox.information(
+                self, "预算表内容为空",
+                "该部门预算文件里能读到预算表，但 12 个月预算没有填任何数。\n\n"
+                "生成执行表时预算列将显示'-'。若本年度确实没编预算，可忽略本条提示。")
+            return
+        if item.text().startswith('关键列异常'):
+            m = re.match(r'关键列异常 源表第(\d+)行', item.text())
+            r = m.group(1) if m else '?'
+            QMessageBox.information(
+                self, "关键列数据异常",
+                f"源表第{r}行关键列数据异常，未计入统计。\n\n"
+                f"“金额”“记账月份”“预算编码”“预算科目”"
+                f"“费用名称”“原费用名称”中存在空值，"
+                f"请在源数据中修正后，重新点击预览。")
+            return
+        if item.text().startswith('预算文件里有、索引里没有：'):
+            unk = getattr(self, 'budget_unknown', {})
+            lines = []
+            for d in sorted(unk):
+                dc, names = unk[d]
+                tag = f"{dc}-" if dc else ""
+                lines.append(f"{tag}{d}：{'、'.join(names)}")
+            QMessageBox.information(
+                self, "预算科目未维护进索引",
+                "下面这些科目在预算文件里写了、科目索引里查不到：\n\n"
+                + "\n".join(lines) + "\n\n"
+                "仅提示，不影响生成，也不会自动新建科目。\n"
+                "确实要用的科目，请到【科目索引】页补进去（补完重新预览）。")
+            return
         self._resolve_unmatched_subjects()
 
     def _refresh_issues(self):
-        """刷新预览下方的问题窗口：列出匹配不到科目的费用，以及找不到预算文件的部门
+        """刷新预览下方的问题窗口：列出关键列异常行、匹配不到科目的费用、找不到预算文件的部门
 
-        未匹配的行已照常计入上方预览统计，这里只是提示"哪里有问题"，
+        关键列异常行已剔除不计统计（必须先修正源数据重新清洗）；
+        未匹配的行照常计入上方预览统计，这里只是提示"哪里有问题"，
         双击条目 → 选择归属科目 → 写回 config/科目索引.xlsx 的费用名称列。
         全部解决后才允许生成报表（生成时正式分类才不会丢数据）。
+
+        另有一条橙色"索引维护提醒"（2026-10-13 起，只提醒不阻断生成，
+        双击看详情）：预算文件里有、索引里没有的科目。索引体检结果
+        （重名 / 名称撞编号 / 编号重复 / 死行）2026-10-14 起不再进这里，
+        有的话写到 config/运行日志.txt（见 _write_startup_log / _log_conflicts）。
         """
         um = self.analyzer.unmatched_subjects
+        bad = getattr(self, 'bad_rows', [])
         self.list_issues.clear()
-        # 预算文件缺失（文件配置问题，仅提示，不阻止生成）
-        for d in self.missing_budget:
-            it = QListWidgetItem(f"未找到预算文件：{d}（请放入 编号-部门名称.xlsx）")
+        # 关键列异常（数据问题，剔除未统计，必须先处理）
+        for r, cause, summ in bad:
+            it = QListWidgetItem(f"关键列异常 源表第{r}行：{cause}（{summ}）")
             it.setForeground(QColor('#c0392b'))
             self.list_issues.addItem(it)
+        # 预算文件三级体检（文件配置/内容问题，仅提示，不阻止生成）：
+        # 红 = 缺文件 / 文件里找不到预算表（要处理），橙 = 预算表没填数（可忽略）
+        for d, (issue, dc) in self.budget_issues.items():
+            tag = f"{dc}-" if dc else ""
+            if issue == 'no_file':
+                it = QListWidgetItem(f"未找到预算文件：{tag}{d}")
+                it.setForeground(QColor('#c0392b'))
+            elif issue == 'no_match':
+                it = QListWidgetItem(f"预算文件找不到预算表：{tag}{d}")
+                it.setForeground(QColor('#c0392b'))
+            else:
+                it = QListWidgetItem(f"预算表内容为空：{tag}{d}")
+                it.setForeground(QColor('#d68910'))
+            self.list_issues.addItem(it)
+        # 索引维护提醒（0.3 新增，只提醒不阻断生成，橙色）：
+        #   预算文件里有、科目索引里没有的科目 → 建议补进索引
+        # （索引体检重名/撞编号一类 2026-10-14 起不再进问题窗口，只写运行日志）
+        unk = getattr(self, 'budget_unknown', {})
+        for d in sorted(unk):
+            dc, names = unk[d]
+            tag = f"{dc}-" if dc else ""
+            it = QListWidgetItem(
+                f"预算文件里有、索引里没有：{tag}{d} —— {'、'.join(names)}")
+            it.setForeground(QColor('#d68910'))
+            it.setToolTip(
+                "这些科目在预算文件里写了，但科目索引里查不到。\n"
+                "生成不受影响（这些行的明细仍按明细行的“预算科目/费用名称”"
+                "去匹配索引；匹配不到的会另外列在问题窗口里）。\n"
+                "建议把确实要用的科目补进科目索引，下次就不用再看这条提醒。")
+            self.list_issues.addItem(it)
         if um:
-            for name in sorted(um, key=lambda n: -um[n]['amount']):
-                info = um[name]
-                self.list_issues.addItem(QListWidgetItem(
-                    f"{name}    {info['count']}笔 / {info['amount'] / 10000:.2f}万元"
-                    f"    （{'、'.join(sorted(info['depts']))}）"))
+            for key in sorted(um, key=lambda k: -um[k]['amount']):
+                info = um[key]
+                rows = info.get('rows', [])
+                label = src_rows_label(rows)
+                it = QListWidgetItem(
+                    f"{unmatched_label(info)}    {info['count']}笔 /"
+                    f" {info['amount'] / 10000:.2f}万元"
+                    f"    （{'、'.join(sorted(info['depts']))}）"
+                    + (f"    {label}" if label else ''))
+                if rows:
+                    it.setToolTip(src_rows_tooltip(rows))
+                self.list_issues.addItem(it)
             self.statusBar().showMessage(
-                f"{len(um)} 个费用名称匹配不到科目，请双击下方问题条目处理")
-        elif not self.missing_budget:
+                f"{len(um)} 项费用匹配不到科目，请双击下方问题条目处理")
+        elif not bad and not self.budget_issues and not unk:
             # 常驻：无问题时显示占位提示
             it = QListWidgetItem("（全部费用已匹配科目）")
             it.setForeground(QColor('#8a94a3'))
             self.list_issues.addItem(it)
-        # 有问题 → 不允许生成（需先解决）；无问题 → 可生成
-        self.btn_gen.setEnabled(not um)
+        # 关键列异常或未匹配 → 不允许生成（需先解决）；无问题 → 可生成
+        self.btn_gen.setEnabled(not bad and not um)
 
     # ── 清洗 + 检查（分类在生成时才做）──
     def clean_and_analyze(self):
@@ -3664,7 +5058,7 @@ class MainWindow(QMainWindow):
 
             if self.analyzer.unmatched_subjects:
                 self.statusBar().showMessage(
-                    f"清洗完成：{len(self.analyzer.unmatched_subjects)} 个费用名称"
+                    f"清洗完成：{len(self.analyzer.unmatched_subjects)} 项费用"
                     f"匹配不到科目，请双击下方问题条目处理")
             else:
                 self.statusBar().showMessage("清洗完成，全部费用已匹配科目")
@@ -3683,12 +5077,19 @@ class MainWindow(QMainWindow):
         self.months = months
         self.progress.setValue(40)
 
+        bad_rows = stats.get('bad_rows', [])
+        self.bad_rows = bad_rows
+        bad_n = len(bad_rows)
         self.lbl_stats.setText(
             f"原始 {stats['raw_rows']} 行\n"
             f"去除: SAP项号 {stats['removed_sap']} 行"
             f" / 不在选中部门 {stats['removed_unknown_org']} 行"
+            f"{f' / 关键列异常 {bad_n} 行' if bad_n else ''}"
             f" → 保留 {stats['kept']} 行"
         )
+
+        # 关键列异常：剔除不统计，异常行列出在下方问题窗口等待用户处理
+        # （不弹窗：问题窗口是专门的报错位置，处理完重新清洗才能生成）
 
         # 月份下拉：默认选最新月份
         self.combo_month.clear()
@@ -3700,13 +5101,24 @@ class MainWindow(QMainWindow):
 
         # 只检查不分类：未匹配科目进问题窗口；全部行计入月度/部门汇总
         self.analyzer.check_only(df, allowed_depts=selected)
-        # 预算文件检查：勾选部门里找不到预算文件的，在问题窗口提示
-        # （命名规则：预算文件夹中的"编号-部门名称.xlsx"，编号或名称有一个对上即可）
-        self.missing_budget = []
+        # 预算文件体检（三级，均不阻止生成，结果进问题窗口）：
+        #   no_file  = 没找到预算文件（命名规则 编号-部门名称.xlsx）
+        #   no_match = 有文件但可见表里没有预算模板表（表头需含 一级科目/二级科目/三级科目，
+        #              或预算表被隐藏/文件格式不符）
+        #   empty    = 命中预算表但预算数值格无任何非零数（部门今年没编预算，
+        #              生成时预算列显示 '-'）
+        self.budget_issues = {}
+        self.budget_unknown = {}
         for d in sorted(selected):
             dc = self.generator._dept_code(self.analyzer, d)
-            if not self.generator._find_budget_file(d, dc):
-                self.missing_budget.append(d)
+            issue, unknown = self.generator.budget_check(d, dc, self.analyzer.index)
+            if issue:
+                self.budget_issues[d] = (issue, dc)   # (问题级别, 部门编号)
+            if unknown:
+                self.budget_unknown[d] = (dc, unknown)   # 索引里没有的科目名
+        # 索引体检（重名/撞编号/编号重复）：不改索引、不进问题窗口，
+        # 有的话写 config/运行日志.txt（2026-10-14 用户要求）
+        self._log_conflicts('预览')
         self._fill_month_tree()
         self._refresh_issues()
 
@@ -3715,6 +5127,15 @@ class MainWindow(QMainWindow):
         try:
             if self.df_active is None:
                 QMessageBox.warning(self, "提示", "请先清洗数据")
+                return
+
+            # 关键列异常未处理完：阻止生成（异常行已剔除未计入统计）
+            if getattr(self, 'bad_rows', None):
+                QMessageBox.warning(
+                    self, "关键列数据异常",
+                    f"还有 {len(self.bad_rows)} 行关键列数据异常未处理"
+                    f"（已剔除、未计入统计）。\n\n"
+                    f"请查看下方问题窗口，修正源数据后重新清洗，再生成。")
                 return
 
             target_month = self.combo_month.currentData()
@@ -3735,7 +5156,7 @@ class MainWindow(QMainWindow):
                 self._refresh_issues()
                 QMessageBox.warning(
                     self, "仍有未匹配",
-                    f"{len(self.analyzer.unmatched_subjects)} 个费用名称、"
+                    f"{len(self.analyzer.unmatched_subjects)} 项费用、"
                     f"{len(self.analyzer.unmatched_depts)} 个部门未匹配，"
                     f"未匹配的明细不参与计算。\n\n"
                     f"请先在预览下方的问题窗口双击处理后再生成。")
@@ -3749,6 +5170,15 @@ class MainWindow(QMainWindow):
             self.progress.setValue(100)
             self.progress.setVisible(False)
 
+            # 国内汇总表（当月版+累计版）：失败不阻断部门文件，单独提示
+            summary_err = ''
+            try:
+                summary_fp = self.generator.generate_summary(
+                    self.analyzer, self.months, target_month, selected)
+            except Exception as e:
+                summary_fp = None
+                summary_err = f"\n\n[国内汇总表生成失败] {e}"
+
             # 显示实际输出文件夹（output/202605费用执行/ 或带括号序号的同名文件夹）
             out_folder = os.path.dirname(results[0][1]) if results else OUTPUT_DIR
             msg = f"已生成 {len(results)} 个部门文件:\n{out_folder}\n\n"
@@ -3756,6 +5186,22 @@ class MainWindow(QMainWindow):
                 msg += f"  {os.path.basename(fp)}\n"
             if len(results) > 20:
                 msg += f"  ... 共 {len(results)} 个\n"
+            if summary_fp:
+                msg += f"\n国内汇总表（当月版+累计版）:\n  {os.path.basename(summary_fp)}\n"
+            msg += summary_err
+            # 数据对比：清洗总额 == 入账总额 + 未入账金额（账本完整性，单位万元）
+            # 生成前已保证无未匹配（has_unmatched 阻止），正常情况下未入账=0"账目平"；
+            # 若不等说明账本构建有问题（漏行/重复累加），一眼可见
+            try:
+                clean_total = float(self.df_active['_amount'].sum())
+                ledger_total = float(sum(self.analyzer.total_ledger.values()))
+                unaccounted = clean_total - ledger_total
+                msg += (f"\n数据对比: 清洗总额 {clean_total/10000:.2f} 万元"
+                        f" = 入账 {ledger_total/10000:.2f} 万元"
+                        f" + 未入账 {unaccounted/10000:.2f} 万元"
+                        + (" ⚠ 有未入账金额！" if unaccounted > 1e-6 else " ✓ 账目平"))
+            except Exception:
+                pass
             QMessageBox.information(self, "生成完成", msg)
             self.statusBar().showMessage(f"生成完成: {len(results)} 个文件")
         except Exception as e:
