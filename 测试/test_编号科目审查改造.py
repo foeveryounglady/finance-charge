@@ -8,8 +8,8 @@
   科目编号全表唯一且不允许为空（2026-11-04 用户要求）；一级/二级名重复
   在树里合并，不算冲突。
 """
-import importlib
 import os
+import sys
 import shutil
 import tempfile
 import unittest
@@ -19,7 +19,12 @@ import xlsxwriter
 from collections import defaultdict
 from python_calamine import CalamineWorkbook
 
-app = importlib.import_module('财务费用分析_编号科目审查改造')
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from _load_app import load_app
+
+app = load_app()
 
 
 def make_index(rows):

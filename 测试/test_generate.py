@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """自动化测试：清洗 → 分类 → 账本 → 生成，结果与源数据对比（开发期工具，不进打包 exe）
 
-运行：python test_generate.py
+运行：python 测试/test_generate.py
 原理：用一套固定假数据跑完整流程，断言输出数字（数据对比）——
   1. 清洗统计（SAP 过滤数 / 部门过滤数 / 保留行数）
   2. 账本守恒：清洗总额 == 账本总额 + 未匹配金额
@@ -13,15 +13,18 @@ import os
 import sys
 import shutil
 import tempfile
-import importlib
 import unittest
 
 import xlsxwriter
 import pandas as pd
 from python_calamine import CalamineWorkbook
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-app = importlib.import_module('财务费用分析')
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from _load_app import load_app
+
+app = load_app()
 
 
 def _num(v):
